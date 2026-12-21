@@ -1,22 +1,22 @@
-'use strict';
-import { commands, window, ExtensionContext, ExtensionMode, Uri } from 'vscode';
+import { commands, window, ExtensionMode, Uri } from 'vscode';
+import type { ExtensionContext } from 'vscode';
 import { DxEditorProvider } from './editor';
 import DocumentView from './view';
 
 // Opens a file in the dx editor of its kind, also when another editor is the one VS Code uses for it.
 function preview(what: string, viewType: (uri: Uri) => string) {
-    return (uri: unknown) => {
+    return (uri: unknown): Thenable<unknown> | undefined => {
         if (!(uri instanceof Uri)) {
-            window.showInformationMessage(
+            void window.showInformationMessage(
                 `Use the explorer context menu or editor title menu to preview ${what} files.`
             );
-            return;
+            return undefined;
         }
         return commands.executeCommand('vscode.openWith', uri, viewType(uri));
     };
 }
 
-export function activate(context: ExtensionContext) {
+export function activate(context: ExtensionContext): void {
     context.subscriptions.push(DxEditorProvider.register(context, 'pdf'));
     context.subscriptions.push(DxEditorProvider.register(context, 'docx'));
     context.subscriptions.push(DxEditorProvider.register(context, 'doc'));
@@ -48,4 +48,4 @@ export function activate(context: ExtensionContext) {
     }
 }
 
-export function deactivate() {}
+export function deactivate(): void {}

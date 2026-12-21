@@ -2,6 +2,10 @@
 // so this module is imported before them.
 import * as lib from 'pdfjs-dist';
 
-(globalThis as any).pdfjsLib = lib;
+declare global {
+    var pdfjsLib: typeof lib;
+}
 
-export const pdfjsLib: any = lib;
+globalThis.pdfjsLib = lib;
+
+export const pdfjsLib = lib;

@@ -1,47 +1,24 @@
-// Renders the block model of doc.js / docx.js as pages of HTML, laid out by the layout engine (core/layout.js),
-// which computes the pages and the lines the way Word does. Every line of a paragraph is drawn as the engine broke
-// it: its height, where its text starts, how its spaces are stretched for justification. While the text is edited
-// the lines flow freely again (see .dx-editing in the stylesheet).
-// Paragraphs carry data-p (the paragraph id of an editable .docx), rendered pieces carry data-s (their slot),
-// which is how an edit in the page finds its way back into the XML.
-import { h } from './shell';
-import { createMeasure, fontStack, lineRatio, DEFAULT_STACK } from './metrics';
-import { createLayout, cellWidths, runLength } from '../core/layout';
+// Renders the block model of doc.ts / docx.ts as pages of HTML, laid out by the layout engine (core/layout.ts).
+import { h } from './shell.ts';
+import { createMeasure, fontStack, lineRatio, DEFAULT_STACK } from './metrics.ts';
+import { createLayout, cellWidths, runLength } from './core/layout.ts';
+import type { DocumentLayout, LayoutLine, LayoutPage } from './core/layout.ts';
+import type {
+    Block,
+    BoxBlock,
+    DocModel,
+    PageSpec,
+    ParagraphBlock,
+    Run,
+    SectionSpec,
+    TableBlock
+} from './core/model.ts';
 
-export interface Page {
-    width: number;
-    height: number;
-    top: number;
-    right: number;
-    bottom: number;
-    left: number;
-    // Distances of the header and footer from the edge of the page.
-    header?: number;
-    footer?: number;
-}
-
-// Headers and footers of one section, by kind: 'default', 'first' (title page) and 'even'.
-export interface Section {
-    header: { [kind: string]: any[] };
-    footer: { [kind: string]: any[] };
-    titlePg?: boolean;
-    start?: number;
-    page?: Page;
-}
-
-export interface Model {
-    blocks: any[];
-    notes?: any[];
-    sections?: Section[];
-    evenOdd?: boolean;
-    page?: Page;
-    font?: { family?: string; size?: number };
-}
-
+export type { PageSpec as Page, SectionSpec as Section, DocModel as Model };
 export { fontStack };
 
 // A4 with 2 cm margins for the binary format, which keeps its page setup in the section properties dx does not read.
-const DEFAULT_PAGE: Page = { width: 595.3, height: 841.9, top: 56.7, right: 56.7, bottom: 56.7, left: 56.7 };
+const DEFAULT_PAGE: PageSpec = { width: 595.3, height: 841.9, top: 56.7, right: 56.7, bottom: 56.7, left: 56.7 };
 
 export interface Rendered {
     pages: HTMLElement[];
@@ -50,40 +27,48 @@ export interface Rendered {
 }
 
 interface SheetParts {
-    page: Page;
+    page: PageSpec;
     section: number;
     number: number;
     kind: string;
-    // The areas above and below the body: the header and footer live there.
     top: HTMLElement;
     body: HTMLElement;
     bottom: HTMLElement;
 }
 
-const pt = (v: number) => +v.toFixed(3) + 'pt';
+const pt = (v: number): string => +v.toFixed(3) + 'pt';
 
 export class Renderer {
     private pages: HTMLElement[] = [];
     private images: string[] = [];
     private words = 0;
-    private model: Model | undefined;
-    private layout: any;
+    private model: DocModel | undefined;
+    private layout: DocumentLayout | undefined;
     private readonly parts = new WeakMap<HTMLElement, SheetParts>();
-    private readonly lineCache = new WeakMap<any, Map<number, any[]>>();
+    private readonly lineCache = new WeakMap<ParagraphBlock, Map<number, LayoutLine[]>>();
     private observer: IntersectionObserver | undefined;
     private readonly pending = new Map<Element, () => void>();
     private disposed = false;
 
+    private readonly root: HTMLElement;
+    private readonly files: Record<string, Uint8Array> | undefined;
+    private readonly editable: boolean;
+    private readonly viewport: Element | undefined;
+
     constructor(
-        private readonly root: HTMLElement,
-        private readonly files: { [name: string]: Uint8Array } | undefined,
-        private readonly editable: boolean,
-        // The scrolling ancestor: pictures far outside of it are not inflated and decoded yet.
-        private readonly viewport?: Element
-    ) {}
+        root: HTMLElement,
+        files: Record<string, Uint8Array> | undefined,
+        editable: boolean,
+        viewport?: Element
+    ) {
+        this.root = root;
+        this.files = files;
+        this.editable = editable;
+        this.viewport = viewport;
+    }
 
     // Stops loading pictures; the blob URLs stay valid until the caller revokes `images`.
-    dispose() {
+    dispose(): void {
         this.disposed = true;
         if (this.observer) {
             this.observer.disconnect();
@@ -95,8 +80,7 @@ export class Renderer {
         return this.pages.length;
     }
 
-    // Renders everything at once.
-    render(model: Model): Rendered {
+    render(model: DocModel): Rendered {
         const steps = this.steps(model);
         while (!steps.next().done) {
             // drained
@@ -104,93 +88,109 @@ export class Renderer {
         return this.result();
     }
 
-    // Live view of the result: the arrays grow while the steps run.
     result(): Rendered {
         return { pages: this.pages, images: this.images, words: this.words };
     }
 
-    // Lays the document out and renders it page by page; every step hands the main thread back.
-    *steps(model: Model): Generator<void> {
+    *steps(model: DocModel): Generator<void> {
         this.model = model;
-        const font = model.font || {};
+        const font = model.font ?? {};
         this.root.style.setProperty('--dx-font', fontStack(font.family) || DEFAULT_STACK);
-        this.root.style.setProperty('--dx-font-size', (font.size || 11) + 'pt');
-        const layout = (this.layout = createLayout(model, createMeasure()));
+        this.root.style.setProperty('--dx-font-size', (font.size ?? 11) + 'pt');
+        const layout = createLayout(model, createMeasure());
+        this.layout = layout;
         const engine = layout.steps();
         let shown = 0;
         for (;;) {
-            const done = !!engine.next().done;
-            // The page in progress may still grow; the ones before it are final.
+            const done = Boolean(engine.next().done);
             const ready = done ? layout.pages.length : layout.pages.length - 1;
             while (shown < ready) {
-                this.renderPage(layout.pages[shown++]);
+                const page = layout.pages[shown++];
+                if (page) {
+                    this.renderPage(page);
+                }
                 yield;
             }
             if (done) {
                 break;
             }
         }
-        if (model.notes && model.notes.length && this.pages.length) {
+        if (model.notes?.length && this.pages.length) {
             const sheet = this.pages[this.pages.length - 1];
-            const parts = this.parts.get(sheet)!;
-            const notes = h('div', 'dx-notes');
-            notes.contentEditable = 'false';
-            const width = this.columnOf(parts.page);
-            for (const block of model.notes) {
-                if (block.type === 'p') {
-                    notes.appendChild(this.paragraph(block, width));
+            const parts = sheet ? this.parts.get(sheet) : undefined;
+            if (parts) {
+                const notes = h('div', 'dx-notes');
+                notes.contentEditable = 'false';
+                const width = this.columnOf(parts.page);
+                for (const block of model.notes) {
+                    if (block.type === 'p') {
+                        notes.appendChild(this.paragraph(block, width));
+                    }
                 }
+                parts.body.appendChild(notes);
             }
-            parts.body.appendChild(notes);
         }
     }
 
     // ---------- pages ----------
 
-    private pageOf(section: number): Page {
-        const sections = this.model && this.model.sections;
-        return (
-            (sections && sections[section] && sections[section].page) || (this.model && this.model.page) || DEFAULT_PAGE
-        );
+    private pageOf(section: number): PageSpec {
+        const sections = this.model?.sections;
+        return sections?.[section]?.page ?? this.model?.page ?? DEFAULT_PAGE;
     }
 
-    private columnOf(page: Page): number {
+    private columnOf(page: PageSpec): number {
         return page.width - page.left - page.right;
     }
 
-    private renderPage(page: any) {
-        const blocks = this.model!.blocks;
+    private renderPage(page: LayoutPage): void {
+        const model = this.model;
+        if (!model) {
+            return;
+        }
+        const blocks = model.blocks;
         const sheet = this.makeSheet(page);
-        const parts = this.parts.get(sheet)!;
+        const parts = this.parts.get(sheet);
+        if (!parts) {
+            return;
+        }
         const width = this.columnOf(parts.page);
-        let prev: { block: any; el: HTMLElement } | null = null;
+        let prev: { block: ParagraphBlock; el: HTMLElement } | null = null;
         for (const part of page.parts) {
             const block = blocks[part.block];
-            if (part.empty) {
+            if (!block) {
                 continue;
             }
-            if (part.rows) {
-                parts.body.appendChild(this.table(block, part.rows[0], part.rows[1]));
+            if ('empty' in part && part.empty) {
+                continue;
+            }
+            if ('rows' in part) {
+                if (block.type === 'table') {
+                    parts.body.appendChild(this.table(block, part.rows[0], part.rows[1]));
+                }
                 prev = null;
                 continue;
             }
-            if (part.whole) {
-                parts.body.appendChild(this.box(block, width));
+            if ('whole' in part) {
+                if (block.type === 'box') {
+                    parts.body.appendChild(this.box(block, width));
+                }
                 prev = null;
+                continue;
+            }
+            if (block.type !== 'p') {
                 continue;
             }
             const el = this.paragraph(block, width, part.lines, part.first, part.last);
             if (part.first) {
                 if (!prev && page.hard) {
-                    // A page that a manual break started drops the space before.
                     el.style.marginTop = '0';
                 }
                 if (prev && block.sid && prev.block.sid === block.sid) {
-                    // Contextual spacing: no space between paragraphs of one style.
-                    if (block.layout && block.layout.contextual) {
+                    if (block.layout?.contextual) {
                         el.style.marginTop = '0';
                     }
-                    if (prev.block.layout && prev.block.layout.contextual) {
+                    if (prev.block.layout?.contextual) {
                         prev.el.style.marginBottom = '0';
                     }
                 }
@@ -200,7 +200,7 @@ export class Renderer {
         }
     }
 
-    private makeSheet(page: any): HTMLElement {
+    private makeSheet(page: LayoutPage): HTMLElement {
         const p = this.pageOf(page.section);
         const sheet = h('div', 'dx-sheet');
         sheet.style.setProperty('--dx-page-width', p.width + 'pt');
@@ -225,22 +225,24 @@ export class Renderer {
             body,
             bottom
         });
-        const sections = this.model!.sections;
-        if (sections && sections[page.section]) {
-            this.attachHeaderFooter(sheet, sections[page.section], page.kind);
+        const section = this.model?.sections?.[page.section];
+        if (section) {
+            this.attachHeaderFooter(sheet, section, page.kind);
         }
         this.root.appendChild(sheet);
         this.pages.push(sheet);
         return sheet;
     }
 
-    // Fills in the page counters of the headers and footers; the total grows while the document is laid out.
-    numberPages() {
+    numberPages(): void {
         const total = String(this.layout ? this.layout.pages.length : this.pages.length);
         for (const sheet of this.pages) {
-            const parts = this.parts.get(sheet)!;
+            const parts = this.parts.get(sheet);
+            if (!parts) {
+                continue;
+            }
             for (const span of Array.from(sheet.querySelectorAll<HTMLElement>('.dx-hf [data-field]'))) {
-                const text = span.dataset.field === 'page' ? String(parts.number) : total;
+                const text = span.dataset['field'] === 'page' ? String(parts.number) : total;
                 if (span.textContent !== text) {
                     span.textContent = text;
                 }
@@ -248,31 +250,32 @@ export class Renderer {
         }
     }
 
-    private attachHeaderFooter(sheet: HTMLElement, section: Section, kind: string) {
-        const parts = this.parts.get(sheet)!;
+    private attachHeaderFooter(sheet: HTMLElement, section: SectionSpec, kind: string): void {
+        const parts = this.parts.get(sheet);
+        if (!parts) {
+            return;
+        }
         const width = this.columnOf(parts.page);
-        const fill = (el: HTMLElement, blocks: any[] | undefined, edge: 'top' | 'bottom', distance: number) => {
+        const fill = (el: HTMLElement, blocks: Block[] | undefined, edge: 'top' | 'bottom', distance: number): void => {
             el.replaceChildren();
-            // Text of headers and footers does not count as words of the document.
-            const words = this.words;
-            for (const b of blocks || []) {
+            const savedWords = this.words;
+            for (const b of blocks ?? []) {
                 if (b.type === 'pagebreak' || b.type === 'section') {
                     continue;
                 }
-                const child =
+                const node =
                     b.type === 'table'
                         ? this.table(b)
                         : b.type === 'box'
                           ? this.box(b, width)
                           : this.paragraph(b, width);
-                if (b.layout && b.layout.frame) {
-                    // A framed paragraph (the page number) is placed by its frame and takes no room.
-                    child.classList.add('dx-framed');
-                    child.style[edge] = pt(distance);
+                if (b.type === 'p' && b.layout?.frame) {
+                    node.classList.add('dx-framed');
+                    node.style[edge] = pt(distance);
                 }
-                el.appendChild(child);
+                el.appendChild(node);
             }
-            this.words = words;
+            this.words = savedWords;
         };
         fill(parts.top, section.header[kind], 'top', parts.page.header ?? 36);
         fill(parts.bottom, section.footer[kind], 'bottom', parts.page.footer ?? 36);
@@ -280,52 +283,54 @@ export class Renderer {
 
     // ---------- paragraphs ----------
 
-    private linesOf(block: any, width: number): any[] {
+    private linesOf(block: ParagraphBlock, width: number): LayoutLine[] {
         let byWidth = this.lineCache.get(block);
         if (!byWidth) {
             byWidth = new Map();
             this.lineCache.set(block, byWidth);
         }
         let lines = byWidth.get(width);
-        if (!lines) {
+        if (!lines && this.layout) {
             lines = this.layout.linesOf(block, width);
-            byWidth.set(width, lines!);
+            byWidth.set(width, lines);
         }
-        return lines!;
+        return lines ?? [];
     }
 
-    // The font and size that set the height of the lines while the text flows freely (editing): the ones most of
-    // its text uses, or those of the paragraph mark when there is no text.
-    private dominant(block: any): { font?: string; size?: number } {
-        const weight = new Map<string, { font?: string; size?: number; n: number }>();
+    private dominant(block: ParagraphBlock): { font?: string | undefined; size?: number | undefined } {
+        const weight = new Map<string, { font?: string | undefined; size?: number | undefined; n: number }>();
         for (const run of block.runs) {
             const n = run.text && !run.br && !run.image ? run.text.length : 0;
             if (n) {
-                const key = (run.font || '') + '|' + (run.size || '');
-                const entry = weight.get(key) || { font: run.font, size: run.size, n: 0 };
+                const key = (run.font ?? '') + '|' + (run.size ?? '');
+                const entry = weight.get(key) ?? { font: run.font, size: run.size, n: 0 };
                 entry.n += n;
                 weight.set(key, entry);
             }
         }
-        let best: { font?: string; size?: number; n: number } | undefined;
+        let best: { font?: string | undefined; size?: number | undefined; n: number } | undefined;
         for (const entry of weight.values()) {
             if (!best || entry.n > best.n) {
                 best = entry;
             }
         }
-        return best || { font: block.markFont, size: block.markSize };
+        return best ?? { font: block.markFont, size: block.markSize };
     }
 
-    // A paragraph, or the lines [from, to) of it that one page shows, drawn line by line for a column `width`
-    // points wide.
-    private paragraph(block: any, width: number, range?: [number, number], first = true, last = true): HTMLElement {
+    private paragraph(
+        block: ParagraphBlock,
+        width: number,
+        range?: [number, number],
+        first = true,
+        last = true
+    ): HTMLElement {
         const p = h('div', 'dx-p' + (block.style ? ' dx-' + block.style : '') + (first ? '' : ' dx-cont'));
         if (block.id !== undefined && this.editable) {
-            p.dataset.p = String(block.id);
+            p.dataset['p'] = String(block.id);
         }
         const s = p.style;
-        const layout = block.layout || {};
-        const left = block.list && !layout.left ? 18 * (block.list.level + 1) : layout.left || 0;
+        const layout = block.layout ?? {};
+        const left = block.list && !layout.left ? 18 * (block.list.level + 1) : (layout.left ?? 0);
         if (block.align) {
             s.textAlign = block.align;
         }
@@ -335,7 +340,6 @@ export class Renderer {
         if (layout.right) {
             s.marginRight = pt(layout.right);
         }
-        // Space before belongs to the start of a paragraph, space after to its end.
         if (layout.before !== undefined && first) {
             s.marginTop = pt(layout.before);
         }
@@ -348,10 +352,8 @@ export class Renderer {
         if (layout.shade) {
             s.background = layout.shade;
         }
-        // How the text flows while it is edited.
         const dom = this.dominant(block);
-        const model = this.model;
-        const stack = fontStack(dom.font) || fontStack(model && model.font && model.font.family) || DEFAULT_STACK;
+        const stack = fontStack(dom.font) || fontStack(this.model?.font?.family) || DEFAULT_STACK;
         if (dom.font) {
             s.fontFamily = stack;
         }
@@ -362,14 +364,17 @@ export class Renderer {
         s.lineHeight =
             spacing && spacing.pt
                 ? pt(spacing.pt)
-                : String(lineRatio(stack) * (spacing ? Math.max(0.1, spacing.factor) : 1));
+                : String(lineRatio(stack) * (spacing?.factor !== undefined ? Math.max(0.1, spacing.factor) : 1));
 
         const lines = this.linesOf(block, width);
         const lastLine = lines[lines.length - 1];
-        const [from, to] = range || [0, lines.length];
+        const [from, to] = range ?? [0, lines.length];
         let text = '';
         for (let k = from; k < to; k++) {
             const l = lines[k];
+            if (!l) {
+                continue;
+            }
             const ln = h('div', 'dx-ln');
             const ls = ln.style;
             ls.height = pt(l.height);
@@ -381,14 +386,12 @@ export class Renderer {
             } else if (block.align === 'right') {
                 shift = free;
             } else if (block.align === 'justify' && l !== lastLine && l.spaces > 0 && free > 0) {
-                // Word justifies by stretching the spaces of the line.
                 ls.wordSpacing = pt(free / l.spaces);
             }
             const indent = l.offset - left + Math.max(0, shift);
             if (indent > 0) {
                 ls.paddingLeft = pt(indent);
             } else if (indent < 0) {
-                // A hanging first line starts left of the paragraph's indent.
                 ls.marginLeft = pt(indent);
             }
             if (k === 0 && block.list) {
@@ -397,10 +400,10 @@ export class Renderer {
             const pieces = this.slice(block.runs, l.start, l.end);
             for (const piece of pieces) {
                 const node = this.run(piece.run);
-                if (piece.run.text === '\t') {
-                    const tab = l.tabs.find((t: any) => t.at === piece.at);
+                if (piece.run.text === '\t' && node instanceof HTMLElement) {
+                    const tab = l.tabs.find(t => t.at === piece.at);
                     if (tab) {
-                        (node as HTMLElement).style.width = pt(tab.width);
+                        node.style.width = pt(tab.width);
                     }
                 }
                 ln.appendChild(node);
@@ -409,7 +412,6 @@ export class Renderer {
                 }
             }
             if (!pieces.length) {
-                // An empty line keeps its height, and it survives a copy.
                 ln.appendChild(h('br'));
             }
             p.appendChild(ln);
@@ -419,11 +421,12 @@ export class Renderer {
         return p;
     }
 
-    private marker(block: any): HTMLElement {
-        const layout = block.layout || {};
-        const marker = h('span', 'dx-marker', block.list.marker);
+    private marker(block: ParagraphBlock): HTMLElement {
+        const layout = block.layout ?? {};
+        const list = block.list;
+        const marker = h('span', 'dx-marker', list?.marker ?? '');
         marker.contentEditable = 'false';
-        const f = block.list.format;
+        const f = list?.format;
         if (f) {
             if (f.font) {
                 marker.style.fontFamily = fontStack(f.font);
@@ -441,17 +444,14 @@ export class Renderer {
                 marker.style.color = f.color;
             }
         }
-        // The marker hangs in the indent unless the paragraph says otherwise.
         const hang = layout.first !== undefined && layout.first < 0 ? -layout.first : 18;
         marker.style.width = pt(hang);
         marker.style.marginLeft = pt(-hang);
         return marker;
     }
 
-    // The runs of characters `from` to `to`, cut where the range cuts them; a piece keeps its run's slot, so the
-    // parts of one run on two lines or pages still save as one.
-    private slice(runs: any[], from: number, to: number): { run: any; at: number }[] {
-        const out: { run: any; at: number }[] = [];
+    private slice(runs: Run[], from: number, to: number): { run: Run; at: number }[] {
+        const out: { run: Run; at: number }[] = [];
         let pos = 0;
         for (const run of runs) {
             const len = runLength(run);
@@ -464,7 +464,7 @@ export class Renderer {
                 if (run.text && !run.atom && (pos < from || end > to)) {
                     const a = Math.max(from, pos) - pos;
                     const b = Math.min(to, end) - pos;
-                    out.push({ run: Object.assign({}, run, { text: run.text.slice(a, b) }), at: pos + a });
+                    out.push({ run: { ...run, text: run.text.slice(a, b) }, at: pos + a });
                 } else {
                     out.push({ run, at: pos });
                 }
@@ -474,11 +474,11 @@ export class Renderer {
         return out;
     }
 
-    private run(run: any): Node {
+    private run(run: Run): Node {
         if (run.br) {
             const br = h('br');
             if (run.slot !== undefined) {
-                br.dataset.s = String(run.slot);
+                br.dataset['s'] = String(run.slot);
             }
             return br;
         }
@@ -487,13 +487,13 @@ export class Renderer {
         }
         const span = h('span', run.text === '\t' ? 'dx-tab' : undefined, run.text);
         if (run.slot !== undefined) {
-            span.dataset.s = String(run.slot);
+            span.dataset['s'] = String(run.slot);
         }
         if (run.atom || run.field) {
             span.contentEditable = 'false';
         }
         if (run.field) {
-            span.dataset.field = run.field;
+            span.dataset['field'] = run.field;
             span.textContent = '0';
         }
         const s = span.style;
@@ -503,7 +503,7 @@ export class Renderer {
         if (run.i) {
             s.fontStyle = 'italic';
         }
-        const decorations = [];
+        const decorations: string[] = [];
         if (run.u) {
             decorations.push('underline');
         }
@@ -518,7 +518,7 @@ export class Renderer {
         }
         if (run.sup || run.sub) {
             s.verticalAlign = run.sup ? 'super' : 'sub';
-            s.fontSize = (run.size || 11) * 0.65 + 'pt';
+            s.fontSize = (run.size ?? 11) * 0.65 + 'pt';
             s.lineHeight = '0';
         }
         if (run.color) {
@@ -546,8 +546,12 @@ export class Renderer {
         return span;
     }
 
-    private image(run: any): Node {
-        const { part, type, width, height } = run.image;
+    private image(run: Run): Node {
+        const imgSpec = run.image;
+        if (!imgSpec) {
+            return h('span', 'dx-img-missing', 'image');
+        }
+        const { part, type, width, height } = imgSpec;
         const files = this.files;
         let node: HTMLElement;
         if (files && type && part in files) {
@@ -556,16 +560,15 @@ export class Renderer {
             img.decoding = 'async';
             node = img;
             this.lazyImage(img, () => {
-                // Reading the part inflates it; only pictures that come into view pay for it.
                 const data = files[part];
                 if (data) {
-                    const url = URL.createObjectURL(new Blob([data as BlobPart], { type }));
+                    const copy = new Uint8Array(data);
+                    const url = URL.createObjectURL(new Blob([copy], { type }));
                     this.images.push(url);
                     img.src = url;
                 }
             });
         } else {
-            // EMF/WMF and missing parts cannot be shown by the browser.
             node = h('span', 'dx-img-missing', 'image');
         }
         node.contentEditable = 'false';
@@ -576,12 +579,12 @@ export class Renderer {
             node.style.height = height + 'pt';
         }
         if (run.slot !== undefined) {
-            node.dataset.s = String(run.slot);
+            node.dataset['s'] = String(run.slot);
         }
         return node;
     }
 
-    private lazyImage(img: HTMLElement, load: () => void) {
+    private lazyImage(img: HTMLElement, load: () => void): void {
         if (!this.viewport || typeof IntersectionObserver !== 'function') {
             load();
             return;
@@ -591,7 +594,7 @@ export class Renderer {
                 entries => {
                     for (const entry of entries) {
                         if (entry.isIntersecting) {
-                            this.observer && this.observer.unobserve(entry.target);
+                            this.observer?.unobserve(entry.target);
                             const pending = this.pending.get(entry.target);
                             this.pending.delete(entry.target);
                             if (pending && !this.disposed) {
@@ -609,13 +612,13 @@ export class Renderer {
 
     // ---------- tables and boxes ----------
 
-    private box(block: any, width: number): HTMLElement {
+    private box(block: BoxBlock, width: number): HTMLElement {
         const box = h('div', 'dx-box');
         box.contentEditable = 'false';
         if (block.width) {
             box.style.maxWidth = block.width + 'pt';
         }
-        const inner = Math.min(width, block.width || width);
+        const inner = Math.min(width, block.width ?? width);
         for (const b of block.blocks) {
             if (b.type === 'table') {
                 box.appendChild(this.table(b));
@@ -626,11 +629,10 @@ export class Renderer {
         return box;
     }
 
-    private row(block: any, r: number, widths: number[][]): HTMLElement {
+    private row(block: TableBlock, r: number, widths: number[][]): HTMLElement {
         const tr = h('tr');
-        block.rows[r].forEach((cell: any, c: number) => {
-            // The .doc reader gives cells as plain block lists.
-            const blocks = Array.isArray(cell) ? cell : cell.blocks;
+        const cells = block.rows[r] ?? [];
+        cells.forEach((cell, c) => {
             const td = h('td');
             if (cell.colspan) {
                 td.colSpan = cell.colspan;
@@ -641,13 +643,14 @@ export class Renderer {
             if (cell.fill) {
                 td.style.background = cell.fill;
             }
-            for (const b of blocks) {
+            const cellWidth = widths[r]?.[c] ?? 1;
+            for (const b of cell.blocks) {
                 if (b.type === 'table') {
                     td.appendChild(this.table(b));
                 } else if (b.type === 'box') {
-                    td.appendChild(this.box(b, widths[r][c]));
+                    td.appendChild(this.box(b, cellWidth));
                 } else if (b.type === 'p') {
-                    td.appendChild(this.paragraph(b, widths[r][c]));
+                    td.appendChild(this.paragraph(b, cellWidth));
                 }
             }
             tr.appendChild(td);
@@ -655,16 +658,14 @@ export class Renderer {
         return tr;
     }
 
-    // The rows `from` to `to` of a table; a part that continues the table on another page starts with its header
-    // rows again. They are a copy for the eye only: no paragraph ids or slots, so edits and saves never see them twice.
-    private table(block: any, from = 0, to = block.rows.length): HTMLElement {
+    private table(block: TableBlock, from = 0, to = block.rows.length): HTMLElement {
         const wrap = h('div', 'dx-table-wrap');
         const table = h('table', 'dx-table' + (block.borders === false ? '' : ' dx-borders'));
-        if (block.grid && block.grid.length && block.grid.every((w: number) => w > 0)) {
+        if (block.grid?.length && block.grid.every(w => w > 0)) {
             table.classList.add('dx-fixed');
-            table.style.width = pt(block.grid.reduce((a: number, b: number) => a + b, 0));
+            table.style.width = pt(block.grid.reduce((a, b) => a + b, 0));
         }
-        if (block.grid && block.grid.length) {
+        if (block.grid?.length) {
             const colgroup = h('colgroup');
             for (const w of block.grid) {
                 const col = h('col');
@@ -678,18 +679,18 @@ export class Renderer {
         const body = h('tbody');
         const widths = cellWidths(block);
         if (from > 0 && block.headerRows) {
-            const words = this.words;
+            const savedWords = this.words;
             for (let r = 0; r < block.headerRows; r++) {
                 const tr = this.row(block, r, widths);
                 tr.classList.add('dx-rep');
                 tr.contentEditable = 'false';
                 for (const el of Array.from(tr.querySelectorAll<HTMLElement>('[data-p], [data-s]'))) {
-                    delete el.dataset.p;
-                    delete el.dataset.s;
+                    delete el.dataset['p'];
+                    delete el.dataset['s'];
                 }
                 body.appendChild(tr);
             }
-            this.words = words;
+            this.words = savedWords;
         }
         for (let r = from; r < to; r++) {
             body.appendChild(this.row(block, r, widths));

@@ -1,17 +1,19 @@
-'use strict';
-import { window, ExtensionContext, ExtensionMode, Memento, WebviewPanel, CancellationToken, Disposable } from 'vscode';
-import { URI, Utils } from 'vscode-uri';
-import { safeJson, makeNonce, csp } from './html';
-import { openExternalLink } from './links';
+import { window, ExtensionMode } from 'vscode';
+import type { ExtensionContext, Memento, WebviewPanel, CancellationToken, Disposable } from 'vscode';
+import { Utils } from 'vscode-uri';
+import type { URI } from 'vscode-uri';
+import { errorMessage, isRecord } from './common/guards';
+import { safeJson, makeNonce, csp } from './common/html';
+import { openExternalLink } from './common/links';
 import type { DxDocument, Kind } from './editor';
 
 const DATA_TIMEOUT_MS = 60000;
 const MAX_STATE_CHARS = 1024 * 1024;
 const MAX_FILE_BYTES = 1024 * 1024 * 1024;
-// Bundles and the stylesheet produced by webpack
+// Bundles and the stylesheet produced by webpack and scripts/build-styles.js
 const WEBVIEW_DIR = 'dist/webview';
 
-function isSaneState(state: any): boolean {
+function isSaneState(state: unknown): boolean {
     if (state === null) {
         return true;
     }
@@ -20,13 +22,17 @@ function isSaneState(state: any): boolean {
     }
     try {
         return JSON.stringify(state).length <= MAX_STATE_CHARS;
-    } catch (err) {
+    } catch {
         return false;
     }
 }
 
+function isArrayLikeNumbers(value: Record<string, unknown>): value is Record<string, unknown> & ArrayLike<number> {
+    return typeof value['length'] === 'number' && Number.isInteger(value['length']) && value['length'] > 0;
+}
+
 // The bytes the webview hands back for a save, checked against the signature of the format.
-export function toFileBytes(body: any, kind: Kind): Uint8Array | undefined {
+export function toFileBytes(body: unknown, kind: Kind): Uint8Array | undefined {
     let out: Uint8Array | undefined;
     if (body instanceof Uint8Array) {
         out = body;
@@ -34,8 +40,8 @@ export function toFileBytes(body: any, kind: Kind): Uint8Array | undefined {
         out = new Uint8Array(body);
     } else if (ArrayBuffer.isView(body)) {
         out = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-    } else if (body && typeof body === 'object' && Number.isInteger(body.length) && body.length > 0) {
-        out = Uint8Array.from(body as ArrayLike<number>);
+    } else if (isRecord(body) && isArrayLikeNumbers(body)) {
+        out = Uint8Array.from(body);
     }
     if (!out || out.length < 5 || out.length > MAX_FILE_BYTES) {
         return undefined;
@@ -43,8 +49,15 @@ export function toFileBytes(body: any, kind: Kind): Uint8Array | undefined {
     if (kind === 'docx' && !(out[0] === 0x50 && out[1] === 0x4b)) {
         return undefined;
     }
-    if (kind === 'pdf' && String.fromCharCode(out[0], out[1], out[2], out[3], out[4]) !== '%PDF-') {
-        return undefined;
+    if (kind === 'pdf') {
+        const b0 = out[0] ?? 0;
+        const b1 = out[1] ?? 0;
+        const b2 = out[2] ?? 0;
+        const b3 = out[3] ?? 0;
+        const b4 = out[4] ?? 0;
+        if (String.fromCharCode(b0, b1, b2, b3, b4) !== '%PDF-') {
+            return undefined;
+        }
     }
     if (kind === 'doc') {
         return undefined;
@@ -57,7 +70,7 @@ export function toFileBytes(body: any, kind: Kind): Uint8Array | undefined {
 export default class DocumentView {
     // Every open view; the integration tests read their status through a test-only command.
     static readonly all = new Set<DocumentView>();
-    public status: any = null;
+    public status: unknown = null;
     private readonly _test: boolean;
     private readonly _panel: WebviewPanel;
     private readonly _storage: Memento;
@@ -65,28 +78,26 @@ export default class DocumentView {
     private readonly _disposables: Disposable[] = [];
     private readonly _pending = new Map<number, { resolve: (b: Uint8Array) => void; reject: (e: Error) => void }>();
     private readonly _direct: boolean;
+    private readonly _document: DxDocument;
     private _requestId = 0;
     private _disposed = false;
 
-    constructor(
-        context: ExtensionContext,
-        private readonly _document: DxDocument,
-        panel: WebviewPanel
-    ) {
+    constructor(context: ExtensionContext, document: DxDocument, panel: WebviewPanel) {
+        this._document = document;
         this._panel = panel;
         this._storage = context.workspaceState;
         this._extensionUri = context.extensionUri;
         this._test = context.extensionMode === ExtensionMode.Test;
         DocumentView.all.add(this);
         // A clean, non-restored local file is fetched by the webview straight from disk (no host round trip).
-        this._direct = _document.uri.scheme === 'file' && !_document.restored && !_document.dirty;
+        this._direct = document.uri.scheme === 'file' && !document.restored && !document.dirty;
         const roots = [Utils.joinPath(this._extensionUri, WEBVIEW_DIR), Utils.joinPath(this._extensionUri, 'media')];
         if (this._direct) {
-            roots.push(Utils.dirname(_document.uri));
+            roots.push(Utils.dirname(document.uri));
         }
         panel.webview.options = { enableScripts: true, localResourceRoots: roots };
         panel.onDidDispose(() => this.dispose(), this, this._disposables);
-        panel.webview.onDidReceiveMessage(e => this.onMessage(e), this, this._disposables);
+        panel.webview.onDidReceiveMessage((e: unknown) => this.onMessage(e), this, this._disposables);
         panel.webview.html = this.getHtml();
     }
 
@@ -98,43 +109,48 @@ export default class DocumentView {
         return this._disposed;
     }
 
-    private onMessage(e: any) {
-        if (!e || typeof e !== 'object') {
+    private onMessage(e: unknown): void {
+        if (!isRecord(e)) {
             return;
         }
-        if (e.loaded) {
-            this.status = e.loaded;
-        } else if (e.refresh) {
+        if (e['loaded']) {
+            this.status = e['loaded'];
+        } else if (e['refresh']) {
             this.refresh();
-        } else if (e.save) {
-            if (isSaneState(e.state)) {
-                this._storage.update(this.stateKey, e.state);
+        } else if (e['save']) {
+            if (isSaneState(e['state'])) {
+                void this._storage.update(this.stateKey, e['state']);
             }
-        } else if (e.changed) {
-            this._document.change(typeof e.reason === 'string' ? e.reason.slice(0, 100) : 'Edit', this);
-        } else if (e.response) {
-            const p = this._pending.get(e.requestId);
+        } else if (e['changed']) {
+            const reason = typeof e['reason'] === 'string' ? e['reason'].slice(0, 100) : 'Edit';
+            this._document.change(reason, this);
+        } else if (e['response']) {
+            const requestId = e['requestId'];
+            if (typeof requestId !== 'number') {
+                return;
+            }
+            const p = this._pending.get(requestId);
             if (!p) {
                 return;
             }
-            this._pending.delete(e.requestId);
-            if (e.error) {
-                p.reject(new Error(String(e.error)));
+            this._pending.delete(requestId);
+            if (e['error']) {
+                p.reject(new Error(errorMessage(e['error'])));
             } else {
-                const bytes = toFileBytes(e.body, this._document.kind);
+                const bytes = toFileBytes(e['body'], this._document.kind);
                 if (bytes) {
                     p.resolve(bytes);
                 } else {
                     p.reject(new Error('The editor returned no valid document data; the file was not written.'));
                 }
             }
-        } else if (typeof e.error === 'string') {
-            this.status = { error: e.error };
+        } else if (typeof e['error'] === 'string') {
+            this.status = { error: e['error'] };
             if (!this._test) {
-                window.showErrorMessage(e.error);
+                void window.showErrorMessage(e['error']);
             }
-        } else if (typeof e.openLink === 'string') {
-            openExternalLink(e.openLink);
+        } else if (typeof e['openLink'] === 'string') {
+            openExternalLink(e['openLink']);
         }
     }
 
@@ -144,29 +160,29 @@ export default class DocumentView {
         doc.ready.then(
             () => {
                 if (!this._disposed) {
-                    this._panel.webview.postMessage({
+                    void this._panel.webview.postMessage({
                         refresh: true,
                         content: doc.documentData,
                         editable: doc.editable
                     });
                 }
             },
-            reason => {
-                const detail = String((reason && reason.message) || reason);
+            (reason: unknown) => {
+                const detail = errorMessage(reason);
                 const error = `Could not open '${Utils.basename(doc.uri)}': ${detail}`;
                 this.status = { error };
                 if (!this._disposed) {
-                    this._panel.webview.postMessage({ failed: detail });
+                    void this._panel.webview.postMessage({ failed: detail });
                 }
                 if (!this._test) {
-                    window.showErrorMessage(error);
+                    void window.showErrorMessage(error);
                 }
             }
         );
     }
 
-    public postTest(action: string) {
-        this._panel.webview.postMessage({ type: 'test', action });
+    public postTest(action: string): void {
+        void this._panel.webview.postMessage({ type: 'test', action });
     }
 
     // Asks the webview for the current bytes; rejects on webview error, cancellation, close or timeout.
@@ -177,7 +193,7 @@ export default class DocumentView {
         const id = ++this._requestId;
         return new Promise<Uint8Array>((resolve, reject) => {
             let sub: Disposable | undefined;
-            const done = () => {
+            const done = (): void => {
                 clearTimeout(timer);
                 if (sub) {
                     sub.dispose();
@@ -204,11 +220,11 @@ export default class DocumentView {
                     reject(err);
                 }
             });
-            this._panel.webview.postMessage({ type: 'getData', requestId: id });
+            void this._panel.webview.postMessage({ type: 'getData', requestId: id });
         });
     }
 
-    public dispose() {
+    public dispose(): void {
         if (this._disposed) {
             return;
         }
@@ -247,7 +263,9 @@ export default class DocumentView {
             test: this._test
         };
         const pdfCss =
-            kind === 'pdf' ? `<link href="${media}/pdfjs/pdf_viewer.css" rel="stylesheet" type="text/css" />` : '';
+            kind === 'pdf'
+                ? `<link href="${media.toString()}/pdfjs/pdf_viewer.css" rel="stylesheet" type="text/css" />`
+                : '';
         return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -255,12 +273,12 @@ export default class DocumentView {
     <meta http-equiv="Content-Security-Policy" content="${csp(webview.cspSource, nonce)}">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     ${pdfCss}
-    <link href="${out}/style.css" rel="stylesheet" type="text/css" />
+    <link href="${out.toString()}/style.css" rel="stylesheet" type="text/css" />
 </head>
 <body>
     <div id="app"></div>
     <script id="dx-options" nonce="${nonce}" type="application/json">${safeJson(options)}</script>
-    <script nonce="${nonce}" src="${out}/${kind === 'pdf' ? 'pdf' : 'word'}.js"></script>
+    <script nonce="${nonce}" src="${out.toString()}/${kind === 'pdf' ? 'pdf' : 'word'}.js"></script>
 </body>
 </html>`;
     }

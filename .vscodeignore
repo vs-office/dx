@@ -22,7 +22,14 @@ docs/**
 .editorconfig
 .prettierrc.json
 .prettierignore
-eslint.config.js
+eslint.config.mjs
 .github/**
 img/icon-*
+.npmrc
+.gitattributes
+CONTRIBUTING.md
+CHANGELOG.md
+package-lock.json
+.vscode-test/**
+.node-version
 **/.DS_Store

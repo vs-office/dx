@@ -1,21 +1,46 @@
-'use strict';
-
 // A small XML tree parser for the OOXML parts. It keeps everything it does not understand
 // (declaration, comments, processing instructions, the raw attribute text) so that a parsed part
 // can be written back byte-for-byte except for the nodes that were edited.
-//
-// Node shapes:
-//   element: { name, attrs: { [name]: value }, children: Node[], raw?: string, selfClosing?: boolean }
-//   text:    { text: string }   (decoded)
-//   other:   { other: string }  (verbatim: <?xml ...?>, <!-- -->, <![CDATA[ ]]>, <!DOCTYPE>)
+
+export interface XmlElement {
+    name: string;
+    attrs: Record<string, string>;
+    children: XmlNode[];
+    raw?: string;
+    selfClosing?: boolean;
+    dirtyAttrs?: boolean;
+}
+
+export interface XmlText {
+    text: string;
+    cdata?: boolean;
+}
+
+export interface XmlOther {
+    other: string;
+}
+
+export type XmlNode = XmlElement | XmlText | XmlOther;
+
+export function isXmlElement(node: XmlNode): node is XmlElement {
+    return 'name' in node;
+}
+
+function isXmlText(node: XmlNode): node is XmlText {
+    return 'text' in node;
+}
+
+function isXmlOther(node: XmlNode): node is XmlOther {
+    return 'other' in node;
+}
 
 const ENTITY = /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g;
 
-function decode(text) {
+export function decode(text: string): string {
     if (text.indexOf('&') < 0) {
         return text;
     }
-    return text.replace(ENTITY, (match, group) => {
+    return text.replace(ENTITY, (match, group: string) => {
         switch (group) {
             case 'amp':
                 return '&';
@@ -33,43 +58,47 @@ function decode(text) {
     });
 }
 
-function encodeText(text) {
+function encodeText(text: string): string {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function encodeAttr(text) {
+function encodeAttr(text: string): string {
     return encodeText(text).replace(/"/g, '&quot;');
 }
 
 const ATTR = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
 
-function parseAttrs(source) {
-    const attrs = {};
+function parseAttrs(source: string): Record<string, string> {
+    const attrs: Record<string, string> = {};
     ATTR.lastIndex = 0;
-    let m;
+    let m: RegExpExecArray | null;
     while ((m = ATTR.exec(source))) {
-        attrs[m[1]] = decode(m[3] !== undefined ? m[3] : m[4]);
+        const key = m[1];
+        if (key !== undefined) {
+            attrs[key] = decode(m[3] !== undefined ? m[3] : (m[4] ?? ''));
+        }
     }
     return attrs;
 }
 
-function parseXml(source) {
-    const root = { name: '#document', attrs: {}, children: [] };
-    const stack = [root];
+export function parseXml(source: string): XmlElement {
+    const root: XmlElement = { name: '#document', attrs: {}, children: [] };
+    const stack: XmlElement[] = [root];
+    const current = (): XmlElement => stack[stack.length - 1] ?? root;
     let i = 0;
     const n = source.length;
     while (i < n) {
         const lt = source.indexOf('<', i);
         if (lt < 0) {
-            stack[stack.length - 1].children.push({ text: decode(source.slice(i)) });
+            current().children.push({ text: decode(source.slice(i)) });
             break;
         }
         if (lt > i) {
-            stack[stack.length - 1].children.push({ text: decode(source.slice(i, lt)) });
+            current().children.push({ text: decode(source.slice(i, lt)) });
         }
         const next = source[lt + 1];
         if (next === '?' || next === '!') {
-            let end;
+            let end: number;
             if (source.startsWith('<!--', lt)) {
                 end = source.indexOf('-->', lt + 4) + 3;
             } else if (source.startsWith('<![CDATA[', lt)) {
@@ -82,9 +111,9 @@ function parseXml(source) {
             }
             const raw = source.slice(lt, end);
             if (raw.startsWith('<![CDATA[')) {
-                stack[stack.length - 1].children.push({ text: raw.slice(9, -3), cdata: true });
+                current().children.push({ text: raw.slice(9, -3), cdata: true });
             } else {
-                stack[stack.length - 1].children.push({ other: raw });
+                current().children.push({ other: raw });
             }
             i = end;
             continue;
@@ -114,7 +143,7 @@ function parseXml(source) {
             const name = body.slice(1).trim();
             while (stack.length > 1) {
                 const open = stack.pop();
-                if (open.name === name) {
+                if (open && open.name === name) {
                     break;
                 }
             }
@@ -125,33 +154,33 @@ function parseXml(source) {
         const space = inner.search(/\s/);
         const name = space < 0 ? inner : inner.slice(0, space);
         const rawAttrs = space < 0 ? '' : inner.slice(space);
-        const element = { name, attrs: parseAttrs(rawAttrs), children: [], raw: rawAttrs, selfClosing };
-        stack[stack.length - 1].children.push(element);
+        const el: XmlElement = { name, attrs: parseAttrs(rawAttrs), children: [], raw: rawAttrs, selfClosing };
+        current().children.push(el);
         if (!selfClosing) {
-            stack.push(element);
+            stack.push(el);
         }
     }
     return root;
 }
 
-function attrsText(node) {
+function attrsText(node: XmlElement): string {
     // Untouched elements keep their original attribute text, edited ones are re-encoded.
     if (node.raw !== undefined && !node.dirtyAttrs) {
         return node.raw;
     }
     let out = '';
     for (const key of Object.keys(node.attrs)) {
-        out += ` ${key}="${encodeAttr(String(node.attrs[key]))}"`;
+        out += ` ${key}="${encodeAttr(String(node.attrs[key] ?? ''))}"`;
     }
     return out;
 }
 
-function serialize(node) {
-    const parts = [];
-    const walk = current => {
-        if (current.other !== undefined) {
+export function serialize(node: XmlNode): string {
+    const parts: string[] = [];
+    const walk = (current: XmlNode): void => {
+        if (isXmlOther(current)) {
             parts.push(current.other);
-        } else if (current.text !== undefined) {
+        } else if (isXmlText(current)) {
             parts.push(current.cdata ? `<![CDATA[${current.text}]]>` : encodeText(current.text));
         } else if (current.name === '#document') {
             current.children.forEach(walk);
@@ -167,57 +196,69 @@ function serialize(node) {
     return parts.join('');
 }
 
-function element(name, attrs, children) {
-    return { name, attrs: attrs || {}, children: children || [], dirtyAttrs: true };
+export function element(name: string, attrs?: Record<string, string>, childNodes?: XmlNode[]): XmlElement {
+    return { name, attrs: attrs ?? {}, children: childNodes ?? [], dirtyAttrs: true };
 }
 
-function setAttr(node, name, value) {
+export function setAttr(node: XmlElement, name: string, value: string): void {
     node.attrs[name] = value;
     node.dirtyAttrs = true;
 }
 
 // Child helpers. Names are matched with their namespace prefix (w:p, a:blip, ...).
-function child(node, name) {
+export function child(node: XmlElement | undefined, name: string): XmlElement | undefined {
     if (!node) {
         return undefined;
     }
     for (const c of node.children) {
-        if (c.name === name) {
+        if (isXmlElement(c) && c.name === name) {
             return c;
         }
     }
     return undefined;
 }
 
-function children(node, name) {
-    return node ? node.children.filter(c => c.name === name) : [];
+export function children(node: XmlElement | undefined, name: string): XmlElement[] {
+    if (!node) {
+        return [];
+    }
+    const out: XmlElement[] = [];
+    for (const c of node.children) {
+        if (isXmlElement(c) && c.name === name) {
+            out.push(c);
+        }
+    }
+    return out;
 }
 
 // The first descendant with the name, depth first.
-function find(node, name) {
-    if (!node || !node.children) {
+export function find(node: XmlElement | undefined, name: string): XmlElement | undefined {
+    if (!node) {
         return undefined;
     }
     for (const c of node.children) {
-        if (c.name === name) {
-            return c;
-        }
-        const deep = find(c, name);
-        if (deep) {
-            return deep;
+        if (isXmlElement(c)) {
+            if (c.name === name) {
+                return c;
+            }
+            const deep = find(c, name);
+            if (deep) {
+                return deep;
+            }
         }
     }
     return undefined;
 }
 
-function textOf(node) {
+export function textOf(node: XmlNode | undefined): string {
     if (!node) {
         return '';
     }
-    if (node.text !== undefined) {
+    if (isXmlText(node)) {
         return node.text;
     }
-    return node.children ? node.children.map(textOf).join('') : '';
+    if (isXmlElement(node)) {
+        return node.children.map(textOf).join('');
+    }
+    return '';
 }
-
-module.exports = { parseXml, serialize, element, setAttr, child, children, find, textOf, decode };
