@@ -266,6 +266,27 @@ test('media parts are inflated on demand and survive a save', () => {
     assert.deepEqual(Array.from(savedImg), Array.from(first));
 });
 
+test('writeDocx stores precompressed media without re-deflating it', () => {
+    const rel = `<Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>`;
+    const doc = readDocx(makeDocx({ body: p('x'), rels: [rel] }));
+    const out = writeDocx(doc, []);
+    const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    // Find local file header for word/media/image1.png and assert compression method === 0 (STORE).
+    let found = false;
+    for (let i = 0; i + 30 < out.length; i++) {
+        if (view.getUint32(i, true) === 0x04034b50) {
+            const nameLen = view.getUint16(i + 26, true);
+            const name = new TextDecoder().decode(out.subarray(i + 30, i + 30 + nameLen));
+            if (name === 'word/media/image1.png') {
+                assert.equal(view.getUint16(i + 8, true), 0, 'PNG media should use STORE (level 0)');
+                found = true;
+                break;
+            }
+        }
+    }
+    assert.ok(found, 'image1.png entry must exist in output zip');
+});
+
 test("Word's last rendered page breaks are ignored: Word lays the pages out again on every open", () => {
     const cell = (t: string) => `<w:tc><w:p><w:r>${t}<w:t>x</w:t></w:r></w:p></w:tc>`;
     const body =

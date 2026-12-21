@@ -3,6 +3,7 @@ import { readDocx, writeDocx } from './core/docx.ts';
 import type { DocxDocument } from './core/docx.ts';
 import { readDoc } from './core/doc.ts';
 import type { DocModel, DocxEdit, DocxEditSegment } from './core/model.ts';
+import { modelToMarkdown } from './markdown.ts';
 import { Renderer } from './render.ts';
 import {
     Shell,
@@ -88,6 +89,7 @@ scroller.appendChild(pagesEl);
 shell.main.appendChild(scroller);
 
 let docx: DocxDocument | undefined;
+let currentModel: DocModel | undefined;
 let pages: HTMLElement[] = [];
 let images: string[] = [];
 let words = 0;
@@ -110,14 +112,30 @@ const editBtn = button('dx-labeled', 'Edit the text of the document', icon(ICONS
 editBtn.appendChild(h('span', '', 'Edit'));
 editBtn.style.display = 'none';
 const fitBtn = button('', 'Fit width', icon(ICONS.fitWidth));
+const copyMdBtn = button('', 'Copy as Markdown', icon(ICONS.copy));
+copyMdBtn.style.display = 'none';
 const readOnlyTag = h('span', 'dx-tag', 'Read-only');
 readOnlyTag.style.display = 'none';
-shell.left.append(editBtn, fitBtn, readOnlyTag);
+shell.left.append(editBtn, fitBtn, copyMdBtn, readOnlyTag);
 
 editBtn.addEventListener('click', () => setEditing(!editing));
 fitBtn.addEventListener('click', () => {
     fitWidth = true;
     applyZoom(fitZoom());
+});
+copyMdBtn.addEventListener('click', () => {
+    if (!currentModel) {
+        return;
+    }
+    const md = modelToMarkdown(currentModel);
+    void navigator.clipboard.writeText(md).then(
+        () => {
+            shell.setMessage('Copied as Markdown');
+        },
+        () => {
+            shell.setMessage('Could not copy to clipboard');
+        }
+    );
 });
 
 function setEditing(on: boolean): void {
@@ -195,10 +213,18 @@ function updatePage(): void {
         const view = scroller.getBoundingClientRect();
         const middle = view.top + view.height / 3;
         let current = 1;
-        for (let i = 0; i < pages.length; i++) {
-            const page = pages[i];
-            if (page && page.getBoundingClientRect().top <= middle) {
-                current = i + 1;
+        if (pages.length > 0) {
+            let lo = 0;
+            let hi = pages.length - 1;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                const page = pages[mid];
+                if (page && page.getBoundingClientRect().top <= middle) {
+                    current = mid + 1;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
             }
         }
         const count = words.toLocaleString() + (words === 1 ? ' word' : ' words');
@@ -231,8 +257,15 @@ function getHighlightCtor(): HighlightConstructor | undefined {
     return typeof ctor === 'function' ? (ctor as HighlightConstructor) : undefined;
 }
 
+interface SearchEntry {
+    nodes: Text[];
+    starts: number[];
+    text: string;
+}
+
 const highlights = getHighlightRegistry();
 const HighlightCtor = getHighlightCtor();
+let searchIndex: SearchEntry[] | null = null;
 let matches: Range[] = [];
 let matchIndex = -1;
 let matchKey = '';
@@ -241,11 +274,8 @@ function escapeRegExp(s: string): string {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function search(q: FindQuery): void {
-    matches = [];
-    const flags = 'gu' + (q.caseSensitive ? '' : 'i');
-    const body = escapeRegExp(q.query);
-    const re = new RegExp(q.entireWord ? `(?<![\\p{L}\\p{N}_])${body}(?![\\p{L}\\p{N}_])` : body, flags);
+function buildSearchIndex(): SearchEntry[] {
+    const entries: SearchEntry[] = [];
     for (const p of Array.from(pagesEl.querySelectorAll('.dx-body .dx-p'))) {
         const nodes: Text[] = [];
         const starts: number[] = [];
@@ -265,9 +295,23 @@ function search(q: FindQuery): void {
             starts.push(text.length);
             text += n.data;
         }
-        if (!text) {
-            continue;
+        if (text) {
+            entries.push({ nodes, starts, text });
         }
+    }
+    return entries;
+}
+
+function search(q: FindQuery): void {
+    matches = [];
+    if (!searchIndex) {
+        searchIndex = buildSearchIndex();
+    }
+    const flags = 'gu' + (q.caseSensitive ? '' : 'i');
+    const body = escapeRegExp(q.query);
+    const re = new RegExp(q.entireWord ? `(?<![\\p{L}\\p{N}_])${body}(?![\\p{L}\\p{N}_])` : body, flags);
+    for (const entry of searchIndex) {
+        const { nodes, starts, text } = entry;
         const locate = (offset: number, end: boolean): [Text, number] | undefined => {
             let i = nodes.length - 1;
             while (i > 0 && ((starts[i] ?? 0) > offset || (end && (starts[i] ?? 0) === offset))) {
@@ -420,6 +464,7 @@ pagesEl.addEventListener('input', () => {
         }
     }
     inputParagraph = null;
+    searchIndex = null;
     if (!changeReported) {
         changeReported = true;
         post({ changed: true, reason: 'Edit text' });
@@ -448,6 +493,19 @@ pagesEl.addEventListener('drop', e => e.preventDefault());
 document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && editing && !shell.findOpen) {
         setEditing(false);
+        return;
+    }
+    const active = document.activeElement;
+    const inInput = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+    if (editing || inInput || e.ctrlKey || e.metaKey || e.altKey || !pages.length) {
+        return;
+    }
+    if (e.key === 'Home') {
+        e.preventDefault();
+        scroller.scrollTop = 0;
+    } else if (e.key === 'End') {
+        e.preventDefault();
+        scroller.scrollTop = scroller.scrollHeight;
     }
 });
 
@@ -542,10 +600,13 @@ function load(bytes: Uint8Array, editable: boolean): void {
         URL.revokeObjectURL(url);
     }
     findHandler.clear();
+    searchIndex = null;
     pagesEl.textContent = '';
     dirty.clear();
     changeReported = false;
     docx = undefined;
+    currentModel = undefined;
+    copyMdBtn.style.display = 'none';
     let model: DocModel;
     let files: Record<string, Uint8Array> | undefined;
     const format = detect(bytes);
@@ -578,6 +639,8 @@ function load(bytes: Uint8Array, editable: boolean): void {
         shell.main.appendChild(scroller);
     }
     pagesEl.classList.toggle('dx-plain', format === 'doc');
+    currentModel = model;
+    copyMdBtn.style.display = '';
     pageWidthPt = model.page?.width ?? 595.3;
 
     const current = new Renderer(pagesEl, files, canEdit, scroller);
@@ -605,6 +668,7 @@ function load(bytes: Uint8Array, editable: boolean): void {
     };
     const finish = (): void => {
         sync();
+        searchIndex = null;
         loading = false;
         editBtn.style.display = canEdit ? '' : 'none';
         readOnlyTag.style.display = canEdit ? 'none' : '';

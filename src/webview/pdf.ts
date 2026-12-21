@@ -161,6 +161,8 @@ for (const [mode, b] of toolButtons) {
     });
 }
 document.addEventListener('keydown', e => {
+    const active = document.activeElement;
+    const inInput = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
     if (
         e.key === 'Escape' &&
         !shell.findOpen &&
@@ -168,6 +170,23 @@ document.addEventListener('keydown', e => {
         viewer.annotationEditorMode !== AnnotationEditorType.NONE
     ) {
         viewer.annotationEditorMode = { mode: AnnotationEditorType.NONE };
+        return;
+    }
+    if (!pdfDocument || inInput || e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+    }
+    if (e.key === 'Home') {
+        e.preventDefault();
+        viewer.currentPageNumber = 1;
+    } else if (e.key === 'End') {
+        e.preventDefault();
+        viewer.currentPageNumber = pdfDocument.numPages;
+    } else if (e.key === 'PageUp') {
+        e.preventDefault();
+        viewer.previousPage();
+    } else if (e.key === 'PageDown') {
+        e.preventDefault();
+        viewer.nextPage();
     }
 });
 
