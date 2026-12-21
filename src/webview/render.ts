@@ -45,7 +45,7 @@ export class Renderer {
     private model: DocModel | undefined;
     private layout: DocumentLayout | undefined;
     private readonly parts = new WeakMap<HTMLElement, SheetParts>();
-    private readonly lineCache = new WeakMap<ParagraphBlock, Map<number, LayoutLine[]>>();
+    private readonly pageFields: { el: HTMLElement; number: number; kind: string }[] = [];
     private observer: IntersectionObserver | undefined;
     private readonly pending = new Map<Element, () => void>();
     private disposed = false;
@@ -236,16 +236,10 @@ export class Renderer {
 
     numberPages(): void {
         const total = String(this.layout ? this.layout.pages.length : this.pages.length);
-        for (const sheet of this.pages) {
-            const parts = this.parts.get(sheet);
-            if (!parts) {
-                continue;
-            }
-            for (const span of Array.from(sheet.querySelectorAll<HTMLElement>('.dx-hf [data-field]'))) {
-                const text = span.dataset['field'] === 'page' ? String(parts.number) : total;
-                if (span.textContent !== text) {
-                    span.textContent = text;
-                }
+        for (const entry of this.pageFields) {
+            const text = entry.kind === 'page' ? String(entry.number) : total;
+            if (entry.el.textContent !== text) {
+                entry.el.textContent = text;
             }
         }
     }
@@ -273,6 +267,12 @@ export class Renderer {
                     node.classList.add('dx-framed');
                     node.style[edge] = pt(distance);
                 }
+                for (const span of Array.from(node.querySelectorAll<HTMLElement>('[data-field]'))) {
+                    const fieldKind = span.dataset['field'];
+                    if (fieldKind) {
+                        this.pageFields.push({ el: span, number: parts.number, kind: fieldKind });
+                    }
+                }
                 el.appendChild(node);
             }
             this.words = savedWords;
@@ -284,17 +284,7 @@ export class Renderer {
     // ---------- paragraphs ----------
 
     private linesOf(block: ParagraphBlock, width: number): LayoutLine[] {
-        let byWidth = this.lineCache.get(block);
-        if (!byWidth) {
-            byWidth = new Map();
-            this.lineCache.set(block, byWidth);
-        }
-        let lines = byWidth.get(width);
-        if (!lines && this.layout) {
-            lines = this.layout.linesOf(block, width);
-            byWidth.set(width, lines);
-        }
-        return lines ?? [];
+        return this.layout ? this.layout.linesOf(block, width) : [];
     }
 
     private dominant(block: ParagraphBlock): { font?: string | undefined; size?: number | undefined } {

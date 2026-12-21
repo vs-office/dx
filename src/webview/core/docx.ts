@@ -1654,9 +1654,19 @@ export function applyEdits(doc: DocxDocument, edits: DocxEdit[]): void {
     }
 }
 
+const PRECOMPRESSED_EXT = /\.(png|jpe?g|webp|gif|zip|docx|xlsx|pptx|pdf)$/i;
+
 export function writeDocx(doc: DocxDocument, edits: DocxEdit[]): Uint8Array {
     applyEdits(doc, edits);
-    const files: Record<string, Uint8Array> = { ...doc.files };
-    files[doc.part] = new TextEncoder().encode(serialize(doc.tree));
-    return fflate.zipSync(files, { level: 6 });
+    const serialized = new TextEncoder().encode(serialize(doc.tree));
+    const files: fflate.Zippable = {};
+    for (const [name, data] of Object.entries(doc.files)) {
+        if (name === doc.part) {
+            files[name] = [serialized, { level: 6 }];
+        } else {
+            // Already-compressed media is stored verbatim (level 0) instead of burning CPU re-deflating it.
+            files[name] = PRECOMPRESSED_EXT.test(name) ? [data, { level: 0 }] : [data, { level: 6 }];
+        }
+    }
+    return fflate.zipSync(files);
 }

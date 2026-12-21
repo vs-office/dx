@@ -114,7 +114,8 @@ export const ICONS = {
     pen: 'M10.5 2.5l3 3-7.5 7.5H3v-3z',
     highlight: 'M2.5 13.5h4M4 12l1-3 5.5-5.5 2 2L7 11zM9.5 4.5l2 2',
     text: 'M3 3.5h10M8 3.5v9.5M6 13h4',
-    ink: 'M2 12c2-4 3.5-6.5 5-3.5s2 3 3.5-.5 2-3 3.5-2'
+    ink: 'M2 12c2-4 3.5-6.5 5-3.5s2 3 3.5-.5 2-3 3.5-2',
+    copy: 'M5.5 2.5h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM3.5 5v7.5a1 1 0 0 0 1 1H10'
 };
 
 export function button(cls: string, title: string, content: string | SVGSVGElement): HTMLButtonElement {
@@ -353,6 +354,17 @@ export class Shell {
         } else if (e.key === 'Escape' && this.findOpen) {
             e.preventDefault();
             this.closeFind();
+        } else if (mod && !e.altKey && this.zoomHandler) {
+            if (e.key === '0') {
+                e.preventDefault();
+                this.zoomHandler.reset();
+            } else if (e.key === '=' || e.key === '+') {
+                e.preventDefault();
+                this.zoomBy(ZOOM_STEP);
+            } else if (e.key === '-') {
+                e.preventDefault();
+                this.zoomBy(1 / ZOOM_STEP);
+            }
         }
     }
 

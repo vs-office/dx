@@ -315,6 +315,8 @@ body {
     /* A page is as tall as Word's; what line spacing adds below the last line may run into the bottom margin. */
     height: var(--dx-page-height);
     min-height: var(--dx-page-height);
+    content-visibility: auto;
+    contain-intrinsic-size: var(--dx-page-width) var(--dx-page-height);
     background: #fff;
     color: #000;
     box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);

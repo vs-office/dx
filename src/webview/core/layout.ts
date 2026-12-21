@@ -530,7 +530,13 @@ export function cellWidths(block: TableBlock): number[][] {
 
 // The height of a stack of blocks (a cell, a text box, a header) laid out in `width` points. Framed paragraphs
 // (a page number in a header) are placed by their frame and take no room.
-function stackHeight(blocks: Block[], model: DocModel, measure: Measure, width: number): number {
+function stackHeight(
+    blocks: Block[],
+    model: DocModel,
+    measure: Measure,
+    width: number,
+    tableCache?: WeakMap<TableBlock, { height: number }[]>
+): number {
     let height = 0;
     let prev: ParagraphBlock | null = null;
     for (const b of blocks) {
@@ -541,12 +547,12 @@ function stackHeight(blocks: Block[], model: DocModel, measure: Measure, width: 
             continue;
         }
         if (b.type === 'table') {
-            height += tableRows(b, model, measure).reduce((s, r) => s + r.height, 0);
+            height += tableRows(b, model, measure, tableCache).reduce((s, r) => s + r.height, 0);
             prev = null;
             continue;
         }
         if (b.type === 'box') {
-            height += stackHeight(b.blocks, model, measure, Math.min(width, b.width ?? width));
+            height += stackHeight(b.blocks, model, measure, Math.min(width, b.width ?? width), tableCache);
             prev = null;
             continue;
         }
@@ -557,18 +563,29 @@ function stackHeight(blocks: Block[], model: DocModel, measure: Measure, width: 
     return height;
 }
 
-function tableRows(block: TableBlock, model: DocModel, measure: Measure): { height: number }[] {
+function tableRows(
+    block: TableBlock,
+    model: DocModel,
+    measure: Measure,
+    cache?: WeakMap<TableBlock, { height: number }[]>
+): { height: number }[] {
+    const cached = cache?.get(block);
+    if (cached) {
+        return cached;
+    }
     const widths = cellWidths(block);
-    return block.rows.map((row, r) => {
+    const result = block.rows.map((row, r) => {
         let height = 0;
         row.forEach((cell, c) => {
             if (!cell.rowspan || cell.rowspan === 1) {
                 const cellWidth = widths[r]?.[c] ?? 1;
-                height = Math.max(height, stackHeight(cell.blocks, model, measure, cellWidth));
+                height = Math.max(height, stackHeight(cell.blocks, model, measure, cellWidth, cache));
             }
         });
         return { height: height + (block.borders === false ? 0 : BORDER) };
     });
+    cache?.set(block, result);
+    return result;
 }
 
 // ---------- pages ----------
@@ -581,7 +598,8 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
     const sections: SectionSpec[] = model.sections?.length ? model.sections : [{ header: {}, footer: {} }];
     const pageOf = (s: number): PageSpec => sections[s]?.page ?? model.page ?? DEFAULT_PAGE;
     const pages: LayoutPage[] = [];
-    const lineCache = new Map<number, LayoutLine[]>();
+    const lineCache = new WeakMap<ParagraphBlock, Map<number, LayoutLine[]>>();
+    const tableCache = new WeakMap<TableBlock, { height: number }[]>();
     const hfCache = new Map<string, number>();
 
     let section = 0;
@@ -605,7 +623,7 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
             return cached;
         }
         const p = pageOf(s);
-        const h = stackHeight(list, model, measure, p.width - p.left - p.right);
+        const h = stackHeight(list, model, measure, p.width - p.left - p.right, tableCache);
         hfCache.set(key, h);
         return h;
     };
@@ -627,18 +645,26 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
         afterHard = hard;
     };
 
-    const linesOf = (i: number): LayoutLine[] => {
-        const cached = lineCache.get(i);
+    const linesFor = (b: ParagraphBlock, w: number): LayoutLine[] => {
+        let byWidth = lineCache.get(b);
+        if (!byWidth) {
+            byWidth = new Map();
+            lineCache.set(b, byWidth);
+        }
+        const cached = byWidth.get(w);
         if (cached) {
             return cached;
         }
+        const lines = paragraphLines(b, model, measure, w);
+        byWidth.set(w, lines);
+        return lines;
+    };
+    const linesOf = (i: number): LayoutLine[] => {
         const b = blocks[i];
         if (!b || b.type !== 'p') {
             return [];
         }
-        const lines = paragraphLines(b, model, measure, width);
-        lineCache.set(i, lines);
-        return lines;
+        return linesFor(b, width);
     };
     const heightOf = (lines: LayoutLine[]): number => lines.reduce((s, l) => s + l.height, 0);
     // The height a run of lines needs on a page: the last one only needs its text to fit.
@@ -729,7 +755,7 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
     };
 
     const placeTable = (i: number, block: TableBlock): void => {
-        const rows = tableRows(block, model, measure);
+        const rows = tableRows(block, model, measure, tableCache);
         const header = block.headerRows ?? 0;
         const headerHeight = rows.slice(0, header).reduce((s, r) => s + r.height, 0);
         let r = 0;
@@ -774,7 +800,7 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
             return 0;
         }
         if (b.type === 'table') {
-            const rows = tableRows(b, model, measure);
+            const rows = tableRows(b, model, measure, tableCache);
             return rows.slice(0, (b.headerRows ?? 0) + 1).reduce((s, r) => s + r.height, 0);
         }
         if (b.type !== 'p') {
@@ -840,7 +866,7 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
             if (block.type === 'table') {
                 placeTable(i, block);
             } else if (block.type === 'box') {
-                const h = stackHeight(block.blocks, model, measure, Math.min(width, block.width ?? width));
+                const h = stackHeight(block.blocks, model, measure, Math.min(width, block.width ?? width), tableCache);
                 if (y + h > room + EPSILON && y > 0) {
                     newPage(false, false);
                 }
@@ -867,7 +893,7 @@ export function createLayout(model: DocModel, measure: Measure): DocumentLayout 
     return {
         pages,
         steps,
-        linesOf: (block: ParagraphBlock, w: number) => paragraphLines(block, model, measure, w)
+        linesOf: (block: ParagraphBlock, w: number) => linesFor(block, w)
     };
 }
 
