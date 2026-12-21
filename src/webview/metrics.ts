@@ -2,6 +2,8 @@
 // ligatures (a canvas with both off), and the height of a line of a font as ascent + descent + line gap, which is
 // the browser's `line-height: normal`.
 
+import type { FontKey, FontMetrics, Measure } from './core/layout.ts';
+
 const GENERIC_SERIF = /times|georgia|cambria|garamond|serif|book|minion|palatino/i;
 const GENERIC_MONO = /courier|consolas|mono|menlo/i;
 
@@ -15,26 +17,17 @@ export function fontStack(name: string | undefined): string {
     return `"${name.replace(/["\\]/g, '')}", ${generic}`;
 }
 
-export interface Font {
-    family: string;
-    size: number;
-    b?: boolean;
-    i?: boolean;
-}
+export type { FontKey as Font, Measure };
 
-export interface Measure {
-    width(text: string, font: Font): number;
-    metrics(font: Font): { ascent: number; descent: number; natural: number };
+interface WordCanvasContext extends CanvasRenderingContext2D {
+    fontVariantLigatures?: string;
 }
 
 const SIZE = 100;
-// The probe for the height of a line is big: the browser rounds ascent, descent and line gap to whole pixels (of the
-// size on the screen), which at 100px (and a zoom other than 100%) is an error of up to half a percent per line.
 const PROBE_SIZE = 1000;
 
-// Ascent (with the line gap above the text), descent and units per em of the fonts Word documents mostly use,
-// from the font files themselves: Word lays lines out with these numbers whatever the browser draws.
-const FONT_LINES: { [family: string]: [number, number, number] } = {
+// Ascent (with the line gap above the text), descent and units per em of the fonts Word documents mostly use.
+const FONT_LINES: Record<string, readonly [number, number, number]> = {
     'times new roman': [1912, 443, 2048],
     arial: [1921, 434, 2048],
     calibri: [1950, 550, 2048],
@@ -47,7 +40,7 @@ const FONT_LINES: { [family: string]: [number, number, number] } = {
     'trebuchet ms': [1923, 455, 2048]
 };
 
-function css(font: Font): string {
+function css(font: FontKey): string {
     return `${font.i ? 'italic ' : ''}${font.b ? 'bold ' : ''}${SIZE}px ${fontStack(font.family) || DEFAULT_STACK}`;
 }
 
@@ -67,7 +60,10 @@ export function lineRatio(stack: string, bold = false, italic = false): number {
         probe.appendChild(document.createElement('span'));
         document.body.appendChild(probe);
     }
-    const span = probe.firstChild as HTMLElement;
+    const span = probe.firstChild;
+    if (!(span instanceof HTMLElement)) {
+        return 1.15;
+    }
     span.style.cssText = `display:inline-block;font:${italic ? 'italic ' : ''}${bold ? 'bold ' : ''}${PROBE_SIZE}px ${stack};line-height:normal`;
     span.textContent = 'Hg';
     const ratio = span.getBoundingClientRect().height / PROBE_SIZE;
@@ -77,15 +73,18 @@ export function lineRatio(stack: string, bold = false, italic = false): number {
 }
 
 export function createMeasure(): Measure {
-    const ctx = document.createElement('canvas').getContext('2d') as any;
+    const ctx: WordCanvasContext | null = document.createElement('canvas').getContext('2d');
+    if (!ctx) {
+        throw new Error('Could not create 2D canvas context for font measurement.');
+    }
     // Word sets text without kerning and without ligatures unless a run asks for them.
     ctx.fontKerning = 'none';
     ctx.textRendering = 'optimizeSpeed';
     ctx.fontVariantLigatures = 'none';
     const widths = new Map<string, number>();
-    const lines = new Map<string, { ascent: number; descent: number; natural: number }>();
+    const lines = new Map<string, FontMetrics>();
     let current = '';
-    const use = (font: Font) => {
+    const use = (font: FontKey): string => {
         const f = css(font);
         if (f !== current) {
             ctx.font = f;
@@ -94,7 +93,7 @@ export function createMeasure(): Measure {
         return f;
     };
     return {
-        width(text, font) {
+        width(text: string, font: FontKey): number {
             const key = css(font) + '\u0000' + text;
             let w = widths.get(key);
             if (w === undefined) {
@@ -104,7 +103,7 @@ export function createMeasure(): Measure {
             }
             return w * font.size;
         },
-        metrics(font) {
+        metrics(font: FontKey): FontMetrics {
             const key = css(font);
             let m = lines.get(key);
             if (!m) {
@@ -118,7 +117,11 @@ export function createMeasure(): Measure {
                 } else {
                     use(font);
                     const box = ctx.measureText('Hg');
-                    const natural = lineRatio(fontStack(font.family) || DEFAULT_STACK, !!font.b, !!font.i);
+                    const natural = lineRatio(
+                        fontStack(font.family) || DEFAULT_STACK,
+                        Boolean(font.b),
+                        Boolean(font.i)
+                    );
                     const descent = (box.fontBoundingBoxDescent || 0.216 * SIZE) / SIZE;
                     // The line gap sits above the text, in the ascent.
                     m = { ascent: natural - descent, descent, natural };

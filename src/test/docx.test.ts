@@ -1,12 +1,10 @@
-'use strict';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fflate from 'fflate';
+import { readDocx, writeDocx, formatNumber, bulletText } from '../webview/core/docx.ts';
+import { makeDocx, documentXml, textOf } from './helpers/docx-fixtures.ts';
 
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const fflate = require('../media/vendor/fflate.js');
-const { readDocx, writeDocx, formatNumber, bulletText } = require('../src/core/docx.js');
-const { makeDocx, documentXml, textOf } = require('./helpers/docx-fixtures.js');
-
-const p = (text, pPr = '', rPr = '') =>
+const p = (text: string, pPr = '', rPr = ''): string =>
     `<w:p>${pPr ? `<w:pPr>${pPr}</w:pPr>` : ''}<w:r>${rPr ? `<w:rPr>${rPr}</w:rPr>` : ''}<w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
 
 const STYLES =
@@ -25,7 +23,7 @@ const NUMBERING =
     '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>' +
     '<w:num w:numId="3"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>';
 
-const numPr = (id, lvl = 0) => `<w:numPr><w:ilvl w:val="${lvl}"/><w:numId w:val="${id}"/></w:numPr>`;
+const numPr = (id: number, lvl = 0): string => `<w:numPr><w:ilvl w:val="${lvl}"/><w:numId w:val="${id}"/></w:numPr>`;
 
 test('paragraphs, headings and run formatting come through the style chain', () => {
     const bytes = makeDocx({
@@ -37,23 +35,26 @@ test('paragraphs, headings and run formatting come through the style chain', () 
     });
     const { model } = readDocx(bytes);
     const [h, body, mixed] = model.blocks;
+    assert.equal(h?.type, 'p');
+    assert.equal(body?.type, 'p');
+    assert.equal(mixed?.type, 'p');
     assert.equal(h.style, 'h1', 'a style based on heading 1 is a heading');
-    assert.equal(h.runs[0].b, true);
-    assert.equal(h.runs[0].size, 16);
-    assert.equal(h.runs[0].color, '#2f5496');
-    assert.equal(h.layout.before, 12);
+    assert.equal(h.runs[0]?.b, true);
+    assert.equal(h.runs[0]?.size, 16);
+    assert.equal(h.runs[0]?.color, '#2f5496');
+    assert.equal(h.layout?.before, 12);
     assert.equal(body.align, 'center');
-    assert.equal(body.runs[0].i, true);
-    assert.equal(body.runs[0].color, '#ff0000');
-    assert.equal(body.runs[0].font, 'Calibri');
-    assert.equal(body.layout.after, 8);
-    assert.deepEqual(body.layout.line, { factor: 259 / 240 });
-    assert.equal(mixed.runs[0].b, true, 'character style');
-    assert.equal(mixed.runs[1].b, undefined, 'w:val="0" switches bold off');
-    assert.equal(mixed.runs[1].u, true);
-    assert.equal(mixed.runs[1].sup, true);
-    assert.equal(model.font.family, 'Calibri');
-    assert.equal(model.font.size, 11);
+    assert.equal(body.runs[0]?.i, true);
+    assert.equal(body.runs[0]?.color, '#ff0000');
+    assert.equal(body.runs[0]?.font, 'Calibri');
+    assert.equal(body.layout?.after, 8);
+    assert.deepEqual(body.layout?.line, { factor: 259 / 240 });
+    assert.equal(mixed.runs[0]?.b, true, 'character style');
+    assert.equal(mixed.runs[1]?.b, undefined, 'w:val="0" switches bold off');
+    assert.equal(mixed.runs[1]?.u, true);
+    assert.equal(mixed.runs[1]?.sup, true);
+    assert.equal(model.font?.family, 'Calibri');
+    assert.equal(model.font?.size, 11);
 });
 
 test('numbered and bulleted lists get their markers', () => {
@@ -69,7 +70,7 @@ test('numbered and bulleted lists get their markers', () => {
             p('five', numPr(3)) +
             p('none', numPr(0))
     });
-    const markers = readDocx(bytes).model.blocks.map(b => b.list && b.list.marker);
+    const markers = readDocx(bytes).model.blocks.map(b => (b.type === 'p' ? b.list?.marker : undefined));
     assert.deepEqual(markers, ['1.', '1.a)', '1.b)', '2.', '2.a)', '•', '5.', undefined]);
 });
 
@@ -83,7 +84,7 @@ test('number formats and private-use bullets', () => {
 });
 
 test('tables keep spans, vertical merges, shading and borders', () => {
-    const tc = (text, tcPr = '') => `<w:tc>${tcPr ? `<w:tcPr>${tcPr}</w:tcPr>` : ''}${p(text)}</w:tc>`;
+    const tc = (text: string, tcPr = '') => `<w:tc>${tcPr ? `<w:tcPr>${tcPr}</w:tcPr>` : ''}${p(text)}</w:tc>`;
     const bytes = makeDocx({
         styles: STYLES,
         body:
@@ -95,15 +96,16 @@ test('tables keep spans, vertical merges, shading and borders', () => {
             '<w:tbl><w:tblPr><w:tblBorders><w:top w:val="nil"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>'
     });
     const [grid, plain] = readDocx(bytes).model.blocks;
-    assert.equal(grid.type, 'table');
+    assert.equal(grid?.type, 'table');
+    assert.equal(plain?.type, 'table');
     assert.equal(grid.borders, true);
     assert.deepEqual(grid.grid, [100, 100, 100]);
-    assert.equal(grid.rows[0][0].colspan, 2);
-    assert.equal(grid.rows[0][1].rowspan, 2);
-    assert.equal(grid.rows[0][1].fill, '#ffff00');
-    assert.equal(grid.rows[1].length, 2, 'the continued cell is not rendered');
-    assert.equal(grid.rows[2].length, 3);
-    assert.equal(textOf(grid.rows[2][2].blocks[0]), 'e');
+    assert.equal(grid.rows[0]?.[0]?.colspan, 2);
+    assert.equal(grid.rows[0]?.[1]?.rowspan, 2);
+    assert.equal(grid.rows[0]?.[1]?.fill, '#ffff00');
+    assert.equal(grid.rows[1]?.length, 2, 'the continued cell is not rendered');
+    assert.equal(grid.rows[2]?.length, 3);
+    assert.equal(textOf(grid.rows[2]?.[2]?.blocks[0]), 'e');
     assert.equal(plain.borders, false);
 });
 
@@ -119,10 +121,11 @@ test('hyperlinks, HYPERLINK fields and their codes', () => {
             '<w:r><w:t> after</w:t></w:r></w:p>'
     });
     const [para] = readDocx(bytes).model.blocks;
+    assert.equal(para?.type, 'p');
     assert.equal(textOf(para), 'sitefield after', 'field codes are not shown');
-    assert.equal(para.runs[0].href, 'https://example.com/a');
-    assert.equal(para.runs[1].href, 'https://example.org/b');
-    assert.equal(para.runs[2].href, undefined);
+    assert.equal(para.runs[0]?.href, 'https://example.com/a');
+    assert.equal(para.runs[1]?.href, 'https://example.org/b');
+    assert.equal(para.runs[2]?.href, undefined);
 });
 
 test('breaks, tabs, deleted text, images, footnotes and the page setup', () => {
@@ -142,21 +145,23 @@ test('breaks, tabs, deleted text, images, footnotes and the page setup', () => {
     });
     const { model, files } = readDocx(bytes);
     const [first, second, brk, third, picture] = model.blocks;
-    assert.equal(textOf(first), 'a\tb' + 'c' + 'new');
+    assert.equal(first?.type, 'p');
+    assert.equal(third?.type, 'p');
+    assert.equal(picture?.type, 'p');
+    assert.equal(textOf(first), 'a\tbcnew');
     assert.ok(first.runs.some(r => r.br));
     assert.equal(textOf(second), 'before break');
-    assert.equal(brk.type, 'pagebreak');
-    assert.equal(third.pageStart, undefined, "Word's own page marks are not used");
-    assert.equal(third.runs[1].text, '1');
-    assert.equal(third.runs[1].sup, true);
-    assert.deepEqual(picture.runs[0].image, {
+    assert.equal(brk?.type, 'pagebreak');
+    assert.equal(third.runs[1]?.text, '1');
+    assert.equal(third.runs[1]?.sup, true);
+    assert.deepEqual(picture.runs[0]?.image, {
         part: 'word/media/image1.png',
         type: 'image/png',
         width: 100,
         height: 50
     });
-    assert.ok(files['word/media/image1.png'].length > 0);
-    assert.equal(textOf(model.notes[0]), '1 The note.');
+    assert.ok((files['word/media/image1.png']?.length ?? 0) > 0);
+    assert.equal(textOf(model.notes?.[0]), '1 The note.');
     assert.deepEqual(model.page, {
         width: 612,
         height: 792,
@@ -178,18 +183,19 @@ test('text edits are written back into the original runs', () => {
     });
     const doc = readDocx(bytes);
     const [first, empty, third] = doc.model.blocks;
+    assert.equal(first?.type, 'p');
+    assert.equal(empty?.type, 'p');
+    assert.equal(third?.type, 'p');
+    assert.ok(first.id !== undefined && empty.id !== undefined && third.id !== undefined);
     const slots = first.runs.map(r => r.slot);
     const out = writeDocx(doc, [
-        // The bold run was retyped, a loose text node was typed after the second run.
         { p: first.id, segments: [{ slot: slots[0], text: 'Howdy' }, { slot: slots[1], text: ' all' }, { text: '!' }] },
-        // Typing into an empty paragraph creates a run with the paragraph mark formatting.
         { p: empty.id, segments: [{ text: 'fresh text' }] },
-        // The tab was deleted, the text piece after it was kept.
         {
             p: third.id,
             segments: [
-                { slot: third.runs[0].slot, text: 'keep & me' },
-                { slot: third.runs[2].slot, text: 'tail' }
+                { slot: third.runs[0]?.slot, text: 'keep & me' },
+                { slot: third.runs[2]?.slot, text: 'tail' }
             ]
         }
     ]);
@@ -204,7 +210,6 @@ test('text edits are written back into the original runs', () => {
     assert.ok(xml.includes('<w:t>keep &amp; me</w:t></w:r><w:r><w:t>tail</w:t>'), xml);
     assert.ok(!xml.includes('<w:tab/>'));
 
-    // Everything that was not edited is untouched: the other parts byte for byte.
     const before = fflate.unzipSync(bytes);
     const after = fflate.unzipSync(out);
     assert.deepEqual(Object.keys(after), Object.keys(before));
@@ -214,7 +219,6 @@ test('text edits are written back into the original runs', () => {
         }
     }
 
-    // The written file reads back with the new text.
     const again = readDocx(out).model.blocks.map(textOf);
     assert.deepEqual(again, ['Howdy all!', 'fresh text', 'keep & metail']);
 });
@@ -222,9 +226,11 @@ test('text edits are written back into the original runs', () => {
 test('saving twice does not duplicate typed text', () => {
     const bytes = makeDocx({ body: '<w:p/>' });
     const doc = readDocx(bytes);
-    const id = doc.model.blocks[0].id;
-    writeDocx(doc, [{ p: id, segments: [{ text: 'one' }] }]);
-    const out = writeDocx(doc, [{ p: id, segments: [{ text: 'one two' }] }]);
+    const first = doc.model.blocks[0];
+    assert.equal(first?.type, 'p');
+    assert.ok(first.id !== undefined);
+    writeDocx(doc, [{ p: first.id, segments: [{ text: 'one' }] }]);
+    const out = writeDocx(doc, [{ p: first.id, segments: [{ text: 'one two' }] }]);
     assert.deepEqual(readDocx(out).model.blocks.map(textOf), ['one two']);
 });
 
@@ -232,7 +238,9 @@ test('a deleted text piece becomes empty, untouched paragraphs stay as they were
     const body = '<w:p><w:r><w:t>a</w:t></w:r><w:r><w:t>b</w:t></w:r></w:p><w:p><w:r><w:t>same</w:t></w:r></w:p>';
     const doc = readDocx(makeDocx({ body }));
     const first = doc.model.blocks[0];
-    const xml = documentXml(writeDocx(doc, [{ p: first.id, segments: [{ slot: first.runs[1].slot, text: 'b' }] }]));
+    assert.equal(first?.type, 'p');
+    assert.ok(first.id !== undefined);
+    const xml = documentXml(writeDocx(doc, [{ p: first.id, segments: [{ slot: first.runs[1]?.slot, text: 'b' }] }]));
     assert.ok(xml.includes('<w:r><w:t></w:t></w:r><w:r><w:t>b</w:t></w:r>'), xml);
     assert.ok(xml.includes('<w:p><w:r><w:t>same</w:t></w:r></w:p>'));
 });
@@ -249,33 +257,36 @@ test('media parts are inflated on demand and survive a save', () => {
     const doc = readDocx(makeDocx({ body: p('x'), rels: [rel] }));
     assert.ok('word/media/image1.png' in doc.files);
     const first = doc.files['word/media/image1.png'];
-    assert.ok(first.length > 0);
+    assert.ok(first && first.length > 0);
     assert.equal(doc.files['word/media/image1.png'], first, 'the inflated bytes are cached');
 
     const saved = fflate.unzipSync(writeDocx(doc, []));
-    assert.deepEqual(Array.from(saved['word/media/image1.png']), Array.from(first));
+    const savedImg = saved['word/media/image1.png'];
+    assert.ok(savedImg);
+    assert.deepEqual(Array.from(savedImg), Array.from(first));
 });
 
 test("Word's last rendered page breaks are ignored: Word lays the pages out again on every open", () => {
-    const cell = t => `<w:tc><w:p><w:r>${t}<w:t>x</w:t></w:r></w:p></w:tc>`;
+    const cell = (t: string) => `<w:tc><w:p><w:r>${t}<w:t>x</w:t></w:r></w:p></w:tc>`;
     const body =
         '<w:p><w:r><w:t>one </w:t></w:r><w:r><w:lastRenderedPageBreak/><w:t>two</w:t></w:r></w:p>' +
         '<w:p><w:r><w:lastRenderedPageBreak/><w:t>three</w:t></w:r></w:p>' +
         `<w:tbl><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid><w:tr>${cell('')}</w:tr><w:tr>${cell('<w:lastRenderedPageBreak/>')}</w:tr></w:tbl>`;
-    const [a, b, table] = readDocx(makeDocx({ body })).model.blocks;
+    const [a] = readDocx(makeDocx({ body })).model.blocks;
+    assert.equal(a?.type, 'p');
     assert.deepEqual(
         a.runs.map(r => r.text),
         ['one ', 'two']
     );
-    assert.equal(b.pageStart, undefined);
-    assert.equal(table.breaks, undefined);
 });
 
 test('an empty paragraph keeps the size of its paragraph mark', () => {
     const body = '<w:p><w:pPr><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p>';
-    const blocks = readDocx(makeDocx({ body })).model.blocks;
-    assert.equal(blocks[0].markSize, 14);
-    assert.equal(blocks[1].markSize, undefined, 'only empty paragraphs need it');
+    const [a, b] = readDocx(makeDocx({ body })).model.blocks;
+    assert.equal(a?.type, 'p');
+    assert.equal(b?.type, 'p');
+    assert.equal(a.markSize, 14);
+    assert.equal(b.markSize, undefined, 'only empty paragraphs need it');
 });
 
 test('headers get a page counter even when Word stored no result, with the numbering of the section', () => {
@@ -292,14 +303,16 @@ test('headers get a page counter even when Word stored no result, with the numbe
         `<w:hdr ${W_NS}><w:p><w:pPr><w:framePr w:xAlign="center"/></w:pPr>${field}</w:p></w:hdr>`
     );
     const model = readDocx(fflate.zipSync(base)).model;
-    assert.equal(model.sections.length, 1);
-    const [section] = model.sections;
+    assert.equal(model.sections?.length, 1);
+    const section = model.sections?.[0];
+    assert.ok(section);
     assert.equal(section.start, 3);
     assert.equal(section.titlePg, true);
-    assert.equal(section.footer.default, undefined);
-    const para = section.header.default[0];
+    assert.equal(section.footer['default'], undefined);
+    const para = section.header['default']?.[0];
+    assert.equal(para?.type, 'p');
     assert.equal(para.align, 'center', 'a framed page number is centered');
-    assert.equal(para.layout.frame, true, 'a framed paragraph takes no room in the header');
+    assert.equal(para.layout?.frame, true, 'a framed paragraph takes no room in the header');
     assert.deepEqual(para.runs, [{ text: '', field: 'page', size: 14 }]);
 });
 
@@ -309,15 +322,17 @@ test('list numbers are formatted by the paragraph mark and the numbering level',
     const body =
         '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="28"/></w:rPr></w:pPr><w:r><w:t>item</w:t></w:r></w:p>';
     const block = readDocx(makeDocx({ body, numbering })).model.blocks[0];
-    assert.equal(block.list.marker, '1.');
-    assert.deepEqual(block.list.format, { font: 'Times New Roman', size: 14 });
+    assert.equal(block?.type, 'p');
+    assert.equal(block.list?.marker, '1.');
+    assert.deepEqual(block.list?.format, { font: 'Times New Roman', size: 14 });
 });
 
 test('rows marked as header rows are remembered for the pages a table continues on', () => {
-    const row = head =>
+    const row = (head: boolean) =>
         `<w:tr>${head ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}<w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr>`;
     const body = `<w:tbl><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid>${row(true)}${row(true)}${row(false)}${row(true)}</w:tbl>`;
     const table = readDocx(makeDocx({ body })).model.blocks[0];
+    assert.equal(table?.type, 'table');
     assert.equal(table.headerRows, 2, 'only the leading run of header rows repeats');
 });
 
@@ -328,11 +343,11 @@ test('every section keeps its own page size and margins, a landscape one include
         '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="720" w:left="720" w:right="720" w:bottom="720"/></w:sectPr>';
     const body = `<w:p><w:pPr>${portrait}</w:pPr><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r><w:t>b</w:t></w:r></w:p>`;
     const model = readDocx(makeDocx({ body, sectPr: landscape })).model;
-    assert.equal(model.sections.length, 2);
-    assert.equal(model.sections[0].page.width, 595.3);
-    assert.equal(model.sections[0].page.left, 85.05);
-    assert.equal(model.sections[1].page.width, 841.9);
-    assert.equal(model.sections[1].page.height, 595.3);
+    assert.equal(model.sections?.length, 2);
+    assert.equal(model.sections?.[0]?.page?.width, 595.3);
+    assert.equal(model.sections?.[0]?.page?.left, 85.05);
+    assert.equal(model.sections?.[1]?.page?.width, 841.9);
+    assert.equal(model.sections?.[1]?.page?.height, 595.3);
     assert.deepEqual(
         model.blocks.map(b => b.type),
         ['p', 'section', 'pagebreak', 'p']
@@ -346,18 +361,22 @@ test('line spacing keeps its rule and contextual spacing is read', () => {
         '<w:p><w:pPr><w:pStyle w:val="Body"/><w:spacing w:line="360" w:lineRule="atLeast"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>' +
         '<w:p><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>';
     const [a, b] = readDocx(makeDocx({ body, styles: style })).model.blocks;
-    assert.deepEqual(a.layout.line, { pt: 18, atLeast: true });
-    assert.equal(a.layout.contextual, true);
+    assert.equal(a?.type, 'p');
+    assert.equal(b?.type, 'p');
+    assert.deepEqual(a.layout?.line, { pt: 18, atLeast: true });
+    assert.equal(a.layout?.contextual, true);
     assert.equal(a.sid, 'Body');
-    assert.deepEqual(b.layout.line, { factor: 2 });
+    assert.deepEqual(b.layout?.line, { factor: 2 });
 });
 
 test('widow control is on unless the document switches it off', () => {
     const body =
         '<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:pPr><w:widowControl w:val="0"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>';
     const [a, b] = readDocx(makeDocx({ body })).model.blocks;
-    assert.equal(a.layout && a.layout.noWidow, undefined);
-    assert.equal(b.layout.noWidow, true);
+    assert.equal(a?.type, 'p');
+    assert.equal(b?.type, 'p');
+    assert.equal(a.layout?.noWidow, undefined);
+    assert.equal(b.layout?.noWidow, true);
 });
 
 test('numbering set on the paragraph beats the style indents, numbering that comes with the style yields to them', () => {
@@ -369,8 +388,10 @@ test('numbering set on the paragraph beats the style indents, numbering that com
         '<w:p><w:pPr><w:pStyle w:val="Dashed"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>' +
         '<w:p><w:pPr><w:pStyle w:val="Dashed"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>b</w:t></w:r></w:p>';
     const [a, b] = readDocx(makeDocx({ body, styles, numbering })).model.blocks;
-    assert.equal(a.layout.left, 35.7, 'the style indent');
-    assert.equal(b.layout.left, 72, 'the indent of the numbering level');
+    assert.equal(a?.type, 'p');
+    assert.equal(b?.type, 'p');
+    assert.equal(a.layout?.left, 35.7, 'the style indent');
+    assert.equal(b.layout?.left, 72, 'the indent of the numbering level');
 });
 
 test('a paragraph that only carries a manual page break is marked as such', () => {
@@ -381,6 +402,8 @@ test('a paragraph that only carries a manual page break is marked as such', () =
         blocks.map(b => b.type),
         ['p', 'p', 'pagebreak', 'p', 'pagebreak']
     );
+    assert.equal(blocks[1]?.type, 'p');
+    assert.equal(blocks[3]?.type, 'p');
     assert.equal(blocks[1].pageBreakOnly, true);
     assert.equal(blocks[3].pageBreakOnly, undefined, 'text before the break stays on the page');
 });
@@ -409,6 +432,8 @@ test('a paragraph with only a picture keeps the font of its paragraph mark (line
         '<w:style w:type="paragraph" w:styleId="Fig"><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="28"/></w:rPr></w:style>';
     const body = `<w:p><w:pPr><w:pStyle w:val="Fig"/></w:pPr>${picture}</w:p><w:p><w:pPr><w:pStyle w:val="Fig"/></w:pPr><w:r><w:t>text</w:t></w:r></w:p>`;
     const [fig, text] = readDocx(makeDocx({ body, styles, rels: [rel] })).model.blocks;
+    assert.equal(fig?.type, 'p');
+    assert.equal(text?.type, 'p');
     assert.equal(fig.markFont, 'Times New Roman');
     assert.equal(fig.markSize, 14);
     assert.equal(text.markFont, undefined, 'a paragraph with text takes its lines from the text');

@@ -1,5 +1,3 @@
-'use strict';
-
 // A reader of the Compound File Binary format (OLE2 / MS-CFB), the container of the Word 97-2003 .doc files.
 // Only reading is needed: the directory is resolved into named streams, each stream is returned as a Uint8Array.
 
@@ -8,7 +6,20 @@ const FREESECT = 0xffffffff;
 const ENDOFCHAIN = 0xfffffffe;
 const MAX_CHAIN = 1 << 22;
 
-function isCfb(bytes) {
+export interface CfbReader {
+    names: () => string[];
+    has: (name: string) => boolean;
+    read: (name: string) => Uint8Array | undefined;
+}
+
+interface DirectoryEntry {
+    name: string;
+    type: number;
+    start: number;
+    size: number;
+}
+
+export function isCfb(bytes: Uint8Array | undefined): boolean {
     if (!bytes || bytes.length < 512) {
         return false;
     }
@@ -20,12 +31,12 @@ function isCfb(bytes) {
     return true;
 }
 
-function readCfb(bytes) {
+export function readCfb(bytes: Uint8Array): CfbReader {
     if (!isCfb(bytes)) {
         throw new Error('The file is not an OLE2 compound document.');
     }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const u32 = offset => view.getUint32(offset, true);
+    const u32 = (offset: number): number => view.getUint32(offset, true);
     const sectorSize = 1 << view.getUint16(0x1e, true);
     const miniSectorSize = 1 << view.getUint16(0x20, true);
     const fatSectors = u32(0x2c);
@@ -40,10 +51,10 @@ function readCfb(bytes) {
         throw new Error('The compound document has an unsupported sector size.');
     }
 
-    const sectorOffset = sector => (sector + 1) * sectorSize;
+    const sectorOffset = (sector: number): number => (sector + 1) * sectorSize;
 
     // DIFAT: the first 109 FAT sector numbers live in the header, the rest in a chain of DIFAT sectors.
-    const fatList = [];
+    const fatList: number[] = [];
     for (let i = 0; i < 109 && fatList.length < fatSectors; i++) {
         fatList.push(u32(0x4c + i * 4));
     }
@@ -65,20 +76,20 @@ function readCfb(bytes) {
         }
     });
 
-    function chain(start, table) {
-        const out = [];
+    function chain(start: number, table: Uint32Array): number[] {
+        const out: number[] = [];
         let sector = start;
         while (sector !== ENDOFCHAIN && sector !== FREESECT && sector < table.length) {
             out.push(sector);
             if (out.length > MAX_CHAIN) {
                 throw new Error('The compound document has a looping sector chain.');
             }
-            sector = table[sector];
+            sector = table[sector] ?? ENDOFCHAIN;
         }
         return out;
     }
 
-    function readChain(start, size) {
+    function readChain(start: number, size?: number): Uint8Array {
         const sectors = chain(start, fat);
         const out = new Uint8Array(size === undefined ? sectors.length * sectorSize : size);
         let written = 0;
@@ -99,10 +110,10 @@ function readCfb(bytes) {
 
     const dir = readChain(firstDirSector);
     const dirView = new DataView(dir.buffer, dir.byteOffset, dir.byteLength);
-    const entries = [];
+    const entries: DirectoryEntry[] = [];
     for (let offset = 0; offset + 128 <= dir.length; offset += 128) {
         const nameLength = dirView.getUint16(offset + 0x40, true);
-        const type = dir[offset + 0x42];
+        const type = dir[offset + 0x42] ?? 0;
         let name = '';
         for (let i = 0; i + 2 < nameLength && i < 64; i += 2) {
             name += String.fromCharCode(dirView.getUint16(offset + i, true));
@@ -130,7 +141,7 @@ function readCfb(bytes) {
         }
     }
 
-    function readMini(start, size) {
+    function readMini(start: number, size: number): Uint8Array {
         const out = new Uint8Array(size);
         let written = 0;
         for (const sector of chain(start, miniFat)) {
@@ -148,7 +159,7 @@ function readCfb(bytes) {
         return out;
     }
 
-    const streams = new Map();
+    const streams = new Map<string, DirectoryEntry>();
     for (const entry of entries) {
         if (entry.type === 2 && !streams.has(entry.name)) {
             streams.set(entry.name, entry);
@@ -157,9 +168,9 @@ function readCfb(bytes) {
 
     return {
         names: () => Array.from(streams.keys()),
-        has: name => streams.has(name),
+        has: (name: string) => streams.has(name),
         // Streams below the cutoff live in the mini stream of the root entry.
-        read(name) {
+        read(name: string): Uint8Array | undefined {
             const entry = streams.get(name);
             if (!entry) {
                 return undefined;
@@ -168,5 +179,3 @@ function readCfb(bytes) {
         }
     };
 }
-
-module.exports = { isCfb, readCfb };

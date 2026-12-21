@@ -1,32 +1,51 @@
 // The frame every dx viewer lives in, the same layout and look as the xl shell:
 // a toolbar on top, the document in the middle with a floating find widget, a status bar at the bottom.
 
-declare function acquireVsCodeApi(): any;
-
 export interface Options {
     kind: 'pdf' | 'docx' | 'doc';
     name: string;
     uri: string;
     media: string;
-    editable?: boolean;
+    editable?: boolean | undefined;
     // Set for a clean local file: the webview reads it straight from disk instead of asking the host.
-    directUrl?: string;
-    state: any;
-    test?: boolean;
+    directUrl?: string | undefined;
+    state: unknown;
+    test?: boolean | undefined;
 }
 
 export const vscode = acquireVsCodeApi();
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
+
 export function readOptions(): Options {
     const node = document.getElementById('dx-options');
     try {
-        return JSON.parse((node && node.textContent) || '{}');
+        const parsed: unknown = JSON.parse(node?.textContent || '{}');
+        if (isRecord(parsed)) {
+            const kind =
+                parsed['kind'] === 'pdf' || parsed['kind'] === 'docx' || parsed['kind'] === 'doc'
+                    ? parsed['kind']
+                    : 'docx';
+            return {
+                kind,
+                name: typeof parsed['name'] === 'string' ? parsed['name'] : '',
+                uri: typeof parsed['uri'] === 'string' ? parsed['uri'] : '',
+                media: typeof parsed['media'] === 'string' ? parsed['media'] : '',
+                editable: typeof parsed['editable'] === 'boolean' ? parsed['editable'] : undefined,
+                directUrl: typeof parsed['directUrl'] === 'string' ? parsed['directUrl'] : undefined,
+                state: parsed['state'] ?? null,
+                test: typeof parsed['test'] === 'boolean' ? parsed['test'] : undefined
+            };
+        }
     } catch {
-        return {} as Options;
+        // Fall through to default.
     }
+    return { kind: 'docx', name: '', uri: '', media: '', state: null };
 }
 
-export function post(message: any): void {
+export function post(message: unknown): void {
     try {
         vscode.postMessage(message);
     } catch {
@@ -34,11 +53,23 @@ export function post(message: any): void {
     }
 }
 
-export function errorText(error: any): string {
+export function errorText(error: unknown): string {
     if (!error) {
         return 'unknown error';
     }
-    return typeof error === 'string' ? error : String(error.message || error);
+    if (typeof error === 'string') {
+        return error;
+    }
+    if (error instanceof Error) {
+        return error.message || String(error);
+    }
+    if (isRecord(error) && typeof error['message'] === 'string') {
+        return error['message'];
+    }
+    if (typeof error === 'number' || typeof error === 'boolean' || typeof error === 'bigint') {
+        return String(error);
+    }
+    return 'unknown error';
 }
 
 export function h<K extends keyof HTMLElementTagNameMap>(
@@ -105,7 +136,6 @@ export interface FindQuery {
 }
 
 export interface FindHandler {
-    // A new or changed query; the viewer jumps to the first match from the current position.
     find(q: FindQuery): void;
     next(q: FindQuery, previous: boolean): void;
     clear(): void;
@@ -139,7 +169,7 @@ export class Shell {
         mc: HTMLButtonElement;
         ww: HTMLButtonElement;
     };
-    private findTimer: any = 0;
+    private findTimer: ReturnType<typeof setTimeout> | undefined;
     findHandler: FindHandler | undefined;
     zoomHandler: ZoomHandler | undefined;
 
@@ -176,13 +206,12 @@ export class Shell {
 
         zOut.addEventListener('click', () => this.zoomBy(1 / ZOOM_STEP));
         zIn.addEventListener('click', () => this.zoomBy(ZOOM_STEP));
-        this.zVal.addEventListener('click', () => this.zoomHandler && this.zoomHandler.reset());
+        this.zVal.addEventListener('click', () => this.zoomHandler?.reset());
         this.main.addEventListener(
             'wheel',
             e => {
                 if ((e.ctrlKey || e.metaKey) && this.zoomHandler) {
                     e.preventDefault();
-                    // Trackpad pinches arrive as small ctrl+wheel deltas: zoom proportionally.
                     this.zoomBy(Math.exp(-Math.max(-50, Math.min(50, e.deltaY)) / 200));
                 }
             },
@@ -208,18 +237,20 @@ export class Shell {
         el.append(input, count, mc, ww, prev, next, close);
 
         input.addEventListener('input', () => {
-            clearTimeout(this.findTimer);
+            if (this.findTimer !== undefined) {
+                clearTimeout(this.findTimer);
+            }
             this.findTimer = setTimeout(() => {
-                this.findTimer = 0;
+                this.findTimer = undefined;
                 this.runFind();
             }, 160);
         });
         input.addEventListener('keydown', e => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                if (this.findTimer) {
+                if (this.findTimer !== undefined) {
                     clearTimeout(this.findTimer);
-                    this.findTimer = 0;
+                    this.findTimer = undefined;
                     this.runFind();
                 } else {
                     this.findNext(e.shiftKey);
@@ -229,7 +260,7 @@ export class Shell {
                 this.closeFind();
             }
         });
-        const toggle = (b: HTMLButtonElement) => {
+        const toggle = (b: HTMLButtonElement): void => {
             b.classList.toggle('on');
             b.setAttribute('aria-pressed', String(b.classList.contains('on')));
             this.runFind();
@@ -250,7 +281,7 @@ export class Shell {
         };
     }
 
-    private runFind() {
+    private runFind(): void {
         if (!this.findHandler) {
             return;
         }
@@ -263,14 +294,14 @@ export class Shell {
         this.findHandler.find(q);
     }
 
-    private findNext(previous: boolean) {
+    private findNext(previous: boolean): void {
         const q = this.query();
         if (this.findHandler && q.query) {
             this.findHandler.next(q, previous);
         }
     }
 
-    openFind() {
+    openFind(): void {
         const f = this.find;
         f.el.style.display = '';
         const selection = window.getSelection();
@@ -283,11 +314,9 @@ export class Shell {
         f.input.select();
     }
 
-    closeFind() {
+    closeFind(): void {
         this.find.el.style.display = 'none';
-        if (this.findHandler) {
-            this.findHandler.clear();
-        }
+        this.findHandler?.clear();
         this.setFindCount(0, 0, false);
         this.main.focus();
     }
@@ -297,9 +326,9 @@ export class Shell {
     }
 
     // current is 1-based; total 0 with a query means nothing was found.
-    setFindCount(current: number, total: number, searched = true) {
+    setFindCount(current: number, total: number, searched = true): void {
         const c = this.find.count;
-        c.classList.toggle('none', searched && total === 0 && !!this.find.input.value);
+        c.classList.toggle('none', searched && total === 0 && Boolean(this.find.input.value));
         if (!searched || !this.find.input.value) {
             c.textContent = '';
         } else if (total === 0) {
@@ -309,7 +338,7 @@ export class Shell {
         }
     }
 
-    private onKey(e: KeyboardEvent) {
+    private onKey(e: KeyboardEvent): void {
         const mod = e.ctrlKey || e.metaKey;
         if (mod && !e.altKey && (e.key === 'f' || e.key === 'F')) {
             e.preventDefault();
@@ -327,13 +356,13 @@ export class Shell {
         }
     }
 
-    enableZoom(handler: ZoomHandler) {
+    enableZoom(handler: ZoomHandler): void {
         this.zoomHandler = handler;
         this.zoomBox.style.display = '';
         this.showZoom(handler.get());
     }
 
-    zoomBy(factor: number) {
+    zoomBy(factor: number): void {
         if (!this.zoomHandler) {
             return;
         }
@@ -341,21 +370,21 @@ export class Shell {
         this.zoomHandler.set(Math.round(next * 1000) / 1000);
     }
 
-    showZoom(zoom: number) {
+    showZoom(zoom: number): void {
         this.zVal.textContent = Math.round(zoom * 100) + '%';
     }
 
-    setMessage(text: string) {
+    setMessage(text: string): void {
         this.msg.textContent = text;
         this.msg.title = text;
     }
 
-    setInfo(text: string) {
+    setInfo(text: string): void {
         this.info.textContent = text;
     }
 
     // A full-size message in place of the document, like the editor placeholder of VS Code.
-    showError(title: string, detail?: string) {
+    showError(title: string, detail?: string): void {
         this.main.textContent = '';
         const box = h('div', 'dx-error');
         box.appendChild(h('div', 'dx-error-title', title));
@@ -370,30 +399,41 @@ export class Shell {
 
 // Remembers the view position of the document, in the webview state and in the workspace state of the host.
 export class ViewState {
-    private timer: any;
+    private timer: ReturnType<typeof setTimeout> | undefined;
+    private readonly options: Options;
+    private readonly version: string;
 
-    constructor(
-        private readonly options: Options,
-        private readonly version: string
-    ) {}
-
-    load(): any {
-        const s = vscode.getState() || this.options.state;
-        return s && s.version === this.version && s.uri === this.options.uri ? s : null;
+    constructor(options: Options, version: string) {
+        this.options = options;
+        this.version = version;
     }
 
-    save(data: any) {
-        clearTimeout(this.timer);
+    load(): Record<string, unknown> | null {
+        const s: unknown = vscode.getState() ?? this.options.state;
+        if (isRecord(s) && s['version'] === this.version && s['uri'] === this.options.uri) {
+            return s;
+        }
+        return null;
+    }
+
+    save(data: Record<string, unknown>): void {
+        if (this.timer !== undefined) {
+            clearTimeout(this.timer);
+        }
         this.timer = setTimeout(() => {
-            const state = Object.assign({ version: this.version, uri: this.options.uri }, data);
+            const state: Record<string, unknown> = { version: this.version, uri: this.options.uri, ...data };
             vscode.setState(state);
             post({ save: true, state });
         }, 250);
     }
 }
 
+function isNumberArray(value: unknown): value is number[] {
+    return Array.isArray(value) && value.every(v => typeof v === 'number');
+}
+
 // Converts whatever carried the file bytes through postMessage into a Uint8Array.
-export function toBytes(body: any): Uint8Array | undefined {
+export function toBytes(body: unknown): Uint8Array | undefined {
     if (body instanceof Uint8Array) {
         return body;
     }
@@ -403,8 +443,8 @@ export function toBytes(body: any): Uint8Array | undefined {
     if (ArrayBuffer.isView(body)) {
         return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
     }
-    if (body && typeof body === 'object' && Array.isArray(body.data)) {
-        return Uint8Array.from(body.data);
+    if (isRecord(body) && isNumberArray(body['data'])) {
+        return Uint8Array.from(body['data']);
     }
     return undefined;
 }
@@ -425,16 +465,16 @@ export function fetchDirect(url: string): Promise<Uint8Array | null> {
 }
 
 // Opens http(s) and mailto links through the host, the webview itself never navigates.
-export function interceptLinks(root: HTMLElement, allow: () => boolean = () => true) {
+export function interceptLinks(root: HTMLElement, allow: () => boolean = () => true): void {
     root.addEventListener(
         'click',
         e => {
-            const target = e.target as Element;
-            const a = target && target.closest ? (target.closest('a[href]') as HTMLAnchorElement) : null;
+            const target = e.target;
+            const a = target instanceof Element ? target.closest<HTMLAnchorElement>('a[href]') : null;
             if (!a) {
                 return;
             }
-            const href = a.getAttribute('href') || '';
+            const href = a.getAttribute('href') ?? '';
             if (/^(https?:|mailto:)/i.test(href)) {
                 e.preventDefault();
                 e.stopPropagation();

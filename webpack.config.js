@@ -1,57 +1,17 @@
 'use strict';
 
-const fs = require('fs');
 const path = require('path');
 const webpack = require('webpack');
 
-const STYLES = [path.resolve(__dirname, 'media/styles/vscode.css')];
-
-function minifyCss(css) {
-    return css
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/\s+/g, ' ')
-        .replace(/\s*([{};:,>])\s*/g, '$1')
-        .replace(/;}/g, '}')
-        .trim();
-}
-
-// Emits the minified stylesheet next to the webview bundles (one request instead of several).
-class StylePlugin {
-    apply(compiler) {
-        const { RawSource } = compiler.webpack.sources;
-        compiler.hooks.thisCompilation.tap('StylePlugin', compilation => {
-            compilation.hooks.processAssets.tap(
-                { name: 'StylePlugin', stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_ADDITIONAL },
-                () => {
-                    for (const file of STYLES) {
-                        compilation.fileDependencies.add(file);
-                    }
-                    const css = STYLES.map(f => minifyCss(fs.readFileSync(f, 'utf8'))).join('\n');
-                    compilation.emitAsset('style.css', new RawSource(css));
-                }
-            );
-        });
-    }
-}
-
-const tsRule = {
-    test: /\.ts$/,
-    exclude: /node_modules/,
-    use: [{ loader: 'ts-loader' }]
-};
-
-module.exports = (env, argv) => {
+module.exports = (_env, argv) => {
     const production = argv.mode === 'production';
-    const base = {
-        mode: 'none',
-        devtool: production ? false : 'source-map',
-        performance: { hints: false },
-        module: { rules: [tsRule] }
-    };
 
     // One bundle for desktop and web: the webworker build only uses workspace.fs and has no Node requires.
     const hostConfig = {
-        ...base,
+        name: 'host',
+        mode: production ? 'production' : 'none',
+        devtool: production ? false : 'source-map',
+        performance: { hints: false },
         target: 'webworker',
         entry: './src/extension.ts',
         output: {
@@ -73,6 +33,24 @@ module.exports = (env, argv) => {
                 path: require.resolve('path-browserify')
             }
         },
+        module: {
+            rules: [
+                {
+                    test: /\.ts$/,
+                    exclude: [/node_modules/, path.resolve(__dirname, 'src', 'webview')],
+                    use: [
+                        {
+                            loader: 'ts-loader',
+                            // tsconfig is a type-check-only config (noEmit, .ts import specifiers); the host bundle emits CommonJS
+                            options: {
+                                onlyCompileBundledFiles: true,
+                                compilerOptions: { noEmit: false, allowImportingTsExtensions: false }
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
         plugins: [new webpack.ProvidePlugin({ process: require.resolve('process/browser.js') })]
     };
 
@@ -80,7 +58,10 @@ module.exports = (env, argv) => {
     // the worker source is inlined as a string and becomes a same-origin blob worker at runtime.
     // dist/webview/word.js carries the .docx and .doc readers and fflate.
     const webviewConfig = {
-        ...base,
+        name: 'webview',
+        mode: production ? 'production' : 'none',
+        devtool: production ? false : 'source-map',
+        performance: { hints: false },
         target: 'web',
         entry: {
             pdf: './src/webview/pdf.ts',
@@ -90,10 +71,10 @@ module.exports = (env, argv) => {
             path: path.resolve(__dirname, 'dist/webview'),
             filename: '[name].js',
             iife: true,
-            clean: true,
+            // style.css is emitted by scripts/build-styles.js
+            clean: { keep: /^style\.css$/ },
             devtoolModuleFilenameTemplate: '../../[resource-path]'
         },
-        plugins: [new StylePlugin()],
         resolve: {
             mainFields: ['browser', 'module', 'main'],
             extensions: ['.ts', '.js', '.mjs'],
@@ -107,7 +88,20 @@ module.exports = (env, argv) => {
             // pdf.js keeps a Node.js code path behind dynamic imports that never run in a webview.
             exprContextCritical: false,
             rules: [
-                tsRule,
+                {
+                    // types are checked by tsc; webpack only strips them and keeps ES modules
+                    test: /\.ts$/,
+                    include: path.resolve(__dirname, 'src', 'webview'),
+                    use: [
+                        {
+                            loader: 'ts-loader',
+                            options: {
+                                transpileOnly: true,
+                                compilerOptions: { module: 'esnext', noEmit: false, allowImportingTsExtensions: false }
+                            }
+                        }
+                    ]
+                },
                 {
                     test: /pdf\.worker\.min\.mjs$/,
                     type: 'asset/source'

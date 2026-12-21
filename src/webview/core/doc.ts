@@ -1,16 +1,12 @@
-'use strict';
-
 // A reader of the Word 97-2003 binary format (MS-DOC).
 // The text comes from the piece table, the paragraph and character properties from the PAPX / CHPX
-// formatted disk pages. The result is the same block model that the DOCX reader produces:
-//   { blocks: [ { type: 'p', style, align, indent, list, runs: [ { text, b, i, u, s, sup, sub, size, color, href, br } ] }
-//               | { type: 'table', rows: [ [ blocks ] ] }  (row -> cell -> blocks)
-//               | { type: 'pagebreak' } ] }
+// formatted disk pages. The result is the same block model that the DOCX reader produces.
 
-const { isCfb, readCfb } = require('./cfb');
+import { isCfb, readCfb } from './cfb.ts';
+import type { Align, Block, DocModel, ParagraphBlock, Run, RunFormat, TableBlock, TableCell } from './model.ts';
 
 // Windows-1252 differs from Latin-1 in 0x80-0x9F; compressed pieces are stored in it.
-const CP1252 = {
+const CP1252: Record<number, number> = {
     0x80: 0x20ac,
     0x82: 0x201a,
     0x83: 0x0192,
@@ -41,7 +37,7 @@ const CP1252 = {
 };
 
 // The colour palette of sprmCIco.
-const ICO = [
+const ICO: readonly (string | undefined)[] = [
     undefined,
     '#000000',
     '#0000ff',
@@ -61,11 +57,71 @@ const ICO = [
     '#c0c0c0'
 ];
 
-const ALIGN = ['left', 'center', 'right', 'justify'];
+const ALIGN: readonly Align[] = ['left', 'center', 'right', 'justify'];
 
-class DocError extends Error {}
+export class DocError extends Error {}
 
-function operandSize(sprm, bytes, offset) {
+interface FibPair {
+    fc: number;
+    lcb: number;
+}
+
+interface Fib {
+    table: '1Table' | '0Table';
+    ccpText: number;
+    stshf: FibPair;
+    chpx: FibPair;
+    papx: FibPair;
+    clx: FibPair;
+}
+
+interface Piece {
+    cpStart: number;
+    cpEnd: number;
+    compressed: boolean;
+    fc: number;
+}
+
+interface FkpRun<T> {
+    start: number;
+    end: number;
+    props: T;
+}
+
+interface PapProps {
+    istd: number;
+    inTable?: boolean | undefined;
+    ttp?: boolean | undefined;
+    itap?: number | undefined;
+    align?: Align | undefined;
+    ilfo?: number | undefined;
+    ilvl?: number | undefined;
+    indent?: number | undefined;
+}
+
+interface ChpProps {
+    b?: boolean | undefined;
+    i?: boolean | undefined;
+    u?: boolean | undefined;
+    s?: boolean | undefined;
+    sup?: boolean | undefined;
+    sub?: boolean | undefined;
+    hidden?: boolean | undefined;
+    size?: number | undefined;
+    color?: string | undefined;
+}
+
+interface FieldState {
+    code: string;
+    result: boolean;
+    href?: string | undefined;
+}
+
+function byteAt(bytes: Uint8Array, offset: number): number {
+    return bytes[offset] ?? 0;
+}
+
+function operandSize(sprm: number, bytes: Uint8Array, offset: number): number {
     switch (sprm >> 13) {
         case 0:
         case 1:
@@ -81,21 +137,26 @@ function operandSize(sprm, bytes, offset) {
         default:
             // Variable length. sprmTDefTable and sprmPChgTabs carry a 16 bit / special size.
             if (sprm === 0xd608 || sprm === 0xd606) {
-                return 2 + (bytes[offset] | (bytes[offset + 1] << 8)) - 1;
+                return 2 + (byteAt(bytes, offset) | (byteAt(bytes, offset + 1) << 8)) - 1;
             }
             if (sprm === 0xc615) {
-                const cb = bytes[offset];
+                const cb = byteAt(bytes, offset);
                 return cb === 255 ? 1 + bytes.length - offset : 1 + cb;
             }
-            return 1 + bytes[offset];
+            return 1 + byteAt(bytes, offset);
     }
 }
 
-// Walks a grpprl and calls visit(sprm, offset) for every property modifier.
-function eachSprm(bytes, start, end, visit) {
+// Walks a grpprl and calls visit(sprm, offset, size) for every property modifier.
+function eachSprm(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    visit: (sprm: number, offset: number, size: number) => void
+): void {
     let offset = start;
     while (offset + 2 <= end) {
-        const sprm = bytes[offset] | (bytes[offset + 1] << 8);
+        const sprm = byteAt(bytes, offset) | (byteAt(bytes, offset + 1) << 8);
         offset += 2;
         const size = operandSize(sprm, bytes, offset);
         if (offset + size > end) {
@@ -106,12 +167,12 @@ function eachSprm(bytes, start, end, visit) {
     }
 }
 
-function toggle(value) {
+function toggle(value: number): boolean | undefined {
     // 0 off, 1 on, 0x80 keep the style value, 0x81 invert it: the styles are not resolved, so it means on.
     return value === 1 || value === 0x81 ? true : value === 0 ? false : undefined;
 }
 
-function readFib(word) {
+function readFib(word: Uint8Array): Fib {
     const view = new DataView(word.buffer, word.byteOffset, word.byteLength);
     if (word.length < 0x200 || view.getUint16(0, true) !== 0xa5ec) {
         throw new DocError('The WordDocument stream has no valid file information block.');
@@ -128,7 +189,7 @@ function readFib(word) {
     const lwStart = 34 + csw * 2 + 2;
     const cslw = view.getUint16(lwStart - 2, true);
     const fcStart = lwStart + cslw * 4 + 2;
-    const pair = index => ({
+    const pair = (index: number): FibPair => ({
         fc: view.getUint32(fcStart + index * 8, true),
         lcb: view.getUint32(fcStart + index * 8 + 4, true)
     });
@@ -142,7 +203,7 @@ function readFib(word) {
     };
 }
 
-function readPieces(table, clx) {
+function readPieces(table: Uint8Array, clx: FibPair): Piece[] {
     const view = new DataView(table.buffer, table.byteOffset, table.byteLength);
     let offset = clx.fc;
     const end = clx.fc + clx.lcb;
@@ -158,7 +219,7 @@ function readPieces(table, clx) {
     if (!Number.isInteger(count) || base + lcb > table.length) {
         throw new DocError('The piece table is damaged.');
     }
-    const pieces = [];
+    const pieces: Piece[] = [];
     for (let i = 0; i < count; i++) {
         const raw = view.getUint32(base + (count + 1) * 4 + i * 8 + 2, true);
         const compressed = (raw & 0x40000000) !== 0;
@@ -174,9 +235,9 @@ function readPieces(table, clx) {
 
 // Decodes the main document text and remembers the file offset of every character,
 // the formatting of a character is looked up by that offset.
-function readText(word, pieces, ccpText) {
-    const chars = [];
-    const fcs = [];
+function readText(word: Uint8Array, pieces: Piece[], ccpText: number): { chars: number[]; fcs: number[] } {
+    const chars: number[] = [];
+    const fcs: number[] = [];
     for (const piece of pieces) {
         if (piece.cpStart >= ccpText) {
             break;
@@ -185,12 +246,12 @@ function readText(word, pieces, ccpText) {
         for (let i = 0; i < count; i++) {
             if (piece.compressed) {
                 const fc = piece.fc + i;
-                const byte = word[fc];
-                chars.push(CP1252[byte] || byte);
+                const byte = byteAt(word, fc);
+                chars.push(CP1252[byte] ?? byte);
                 fcs.push(fc);
             } else {
                 const fc = piece.fc + i * 2;
-                chars.push(word[fc] | (word[fc + 1] << 8));
+                chars.push(byteAt(word, fc) | (byteAt(word, fc + 1) << 8));
                 fcs.push(fc);
             }
         }
@@ -199,8 +260,13 @@ function readText(word, pieces, ccpText) {
 }
 
 // Reads every FKP of a PlcBte into a sorted list of [fcStart, fcEnd) ranges with their parsed properties.
-function readFkps(word, table, plc, parseEntry) {
-    const runs = [];
+function readFkps<T>(
+    word: Uint8Array,
+    table: Uint8Array,
+    plc: FibPair,
+    parseEntry: (fkp: Uint8Array, crun: number, r: number) => T
+): FkpRun<T>[] {
+    const runs: FkpRun<T>[] = [];
     if (!plc.lcb) {
         return runs;
     }
@@ -214,7 +280,7 @@ function readFkps(word, table, plc, parseEntry) {
         }
         const fkp = word.subarray(page, page + 512);
         const fkpView = new DataView(fkp.buffer, fkp.byteOffset, 512);
-        const crun = fkp[511];
+        const crun = byteAt(fkp, 511);
         for (let r = 0; r < crun; r++) {
             runs.push({
                 start: fkpView.getUint32(r * 4, true),
@@ -227,82 +293,86 @@ function readFkps(word, table, plc, parseEntry) {
     return runs;
 }
 
-function findRun(runs, fc) {
+function findRun<T>(runs: FkpRun<T>[], fc: number): T | undefined {
     let low = 0;
     let high = runs.length - 1;
     while (low <= high) {
         const mid = (low + high) >> 1;
-        if (fc < runs[mid].start) {
+        const run = runs[mid];
+        if (!run) {
+            break;
+        }
+        if (fc < run.start) {
             high = mid - 1;
-        } else if (fc >= runs[mid].end) {
+        } else if (fc >= run.end) {
             low = mid + 1;
         } else {
-            return runs[mid].props;
+            return run.props;
         }
     }
     return undefined;
 }
 
-function parsePapx(fkp, crun, r) {
-    const props = { istd: 0 };
-    const offset = fkp[(crun + 1) * 4 + r * 13] * 2;
+function parsePapx(fkp: Uint8Array, crun: number, r: number): PapProps {
+    const props: PapProps = { istd: 0 };
+    const offset = byteAt(fkp, (crun + 1) * 4 + r * 13) * 2;
     if (!offset) {
         return props;
     }
-    let cb = fkp[offset];
+    let cb = byteAt(fkp, offset);
     let start = offset + 1;
     let size = cb * 2 - 1;
     if (cb === 0) {
-        cb = fkp[offset + 1];
+        cb = byteAt(fkp, offset + 1);
         start = offset + 2;
         size = cb * 2;
     }
     const end = Math.min(start + size, 511);
-    props.istd = fkp[start] | (fkp[start + 1] << 8);
+    props.istd = byteAt(fkp, start) | (byteAt(fkp, start + 1) << 8);
     eachSprm(fkp, start + 2, end, (sprm, at) => {
         switch (sprm) {
             case 0x2416:
-                props.inTable = fkp[at] !== 0;
+                props.inTable = byteAt(fkp, at) !== 0;
                 break;
             case 0x2417:
-                props.ttp = fkp[at] !== 0;
+                props.ttp = byteAt(fkp, at) !== 0;
                 break;
             case 0x6649:
-                props.itap = fkp[at] | (fkp[at + 1] << 8);
+                props.itap = byteAt(fkp, at) | (byteAt(fkp, at + 1) << 8);
                 break;
             case 0x2403:
             case 0x2461:
-                props.align = ALIGN[fkp[at]];
+                props.align = ALIGN[byteAt(fkp, at)];
                 break;
             case 0x460b:
-                props.ilfo = fkp[at] | (fkp[at + 1] << 8);
+                props.ilfo = byteAt(fkp, at) | (byteAt(fkp, at + 1) << 8);
                 break;
             case 0x260a:
-                props.ilvl = fkp[at];
+                props.ilvl = byteAt(fkp, at);
                 break;
             case 0x840f:
             case 0x845e: {
-                const v = fkp[at] | (fkp[at + 1] << 8);
+                const v = byteAt(fkp, at) | (byteAt(fkp, at + 1) << 8);
                 props.indent = v > 0x7fff ? v - 0x10000 : v;
                 break;
             }
         }
     });
-    if (props.itap > 0) {
+    if (props.itap !== undefined && props.itap > 0) {
         props.inTable = true;
     }
     return props;
 }
 
-function parseChpx(fkp, crun, r) {
-    const props = {};
-    const offset = fkp[(crun + 1) * 4 + r] * 2;
+function parseChpx(fkp: Uint8Array, crun: number, r: number): ChpProps {
+    const props: ChpProps = {};
+    const offset = byteAt(fkp, (crun + 1) * 4 + r) * 2;
     if (!offset) {
         return props;
     }
-    const cb = fkp[offset];
+    const cb = byteAt(fkp, offset);
     eachSprm(fkp, offset + 1, Math.min(offset + 1 + cb, 511), (sprm, at) => {
-        const v = fkp[at];
+        const v = byteAt(fkp, at);
         switch (sprm) {
             case 0x0835:
                 props.b = toggle(v);
@@ -325,15 +395,18 @@ function parseChpx(fkp, crun, r) {
                 props.sub = v === 2;
                 break;
             case 0x4a43:
-                props.size = (fkp[at] | (fkp[at + 1] << 8)) / 2;
+                props.size = (byteAt(fkp, at) | (byteAt(fkp, at + 1) << 8)) / 2;
                 break;
             case 0x2a42:
                 props.color = ICO[v];
                 break;
             case 0x6870:
-                if (!(fkp[at + 3] & 0xff)) {
+                if (!(byteAt(fkp, at + 3) & 0xff)) {
                     props.color =
-                        '#' + [fkp[at], fkp[at + 1], fkp[at + 2]].map(x => x.toString(16).padStart(2, '0')).join('');
+                        '#' +
+                        [byteAt(fkp, at), byteAt(fkp, at + 1), byteAt(fkp, at + 2)]
+                            .map(x => x.toString(16).padStart(2, '0'))
+                            .join('');
                 }
                 break;
         }
@@ -342,8 +415,8 @@ function parseChpx(fkp, crun, r) {
 }
 
 // The sti of every style: 1-9 are the headings, 62 the title, 74 the subtitle.
-function readStyles(table, stshf) {
-    const styles = [];
+function readStyles(table: Uint8Array, stshf: FibPair): (number | undefined)[] {
+    const styles: (number | undefined)[] = [];
     if (!stshf.lcb || stshf.fc + stshf.lcb > table.length) {
         return styles;
     }
@@ -360,7 +433,10 @@ function readStyles(table, stshf) {
     return styles;
 }
 
-function styleName(sti) {
+function styleName(sti: number | undefined): string | undefined {
+    if (sti === undefined) {
+        return undefined;
+    }
     if (sti >= 1 && sti <= 9) {
         return 'h' + Math.min(sti, 6);
     }
@@ -373,7 +449,7 @@ function styleName(sti) {
     return undefined;
 }
 
-function sameFormat(a, b) {
+function sameFormat(a: RunFormat, b: RunFormat): boolean {
     return (
         a.b === b.b &&
         a.i === b.i &&
@@ -387,29 +463,36 @@ function sameFormat(a, b) {
     );
 }
 
-function buildRuns(chars, fcs, start, end, chpx, fields) {
-    const runs = [];
-    let current;
-    const push = (text, format) => {
+function buildRuns(
+    chars: number[],
+    fcs: number[],
+    start: number,
+    end: number,
+    chpx: FkpRun<ChpProps>[],
+    fields: FieldState[]
+): Run[] {
+    const runs: Run[] = [];
+    let current: Run | undefined;
+    const push = (text: string, format: RunFormat): void => {
         if (current && !current.br && sameFormat(current, format)) {
-            current.text += text;
+            current.text = (current.text ?? '') + text;
         } else {
-            current = Object.assign({ text }, format);
+            current = { text, ...format };
             runs.push(current);
         }
     };
     for (let i = start; i < end; i++) {
-        const c = chars[i];
+        const c = chars[i] ?? 0;
         if (c === 0x13) {
-            fields.push({ code: '', result: false, href: undefined });
+            fields.push({ code: '', result: false });
             continue;
         }
-        if (c === 0x14 && fields.length) {
-            const field = fields[fields.length - 1];
-            field.result = true;
-            const link = /HYPERLINK\s+(?:\\l\s+)?"([^"]+)"/i.exec(field.code);
-            if (link && !/\\l/.test(field.code)) {
-                field.href = link[1];
+        const top = fields[fields.length - 1];
+        if (c === 0x14 && top) {
+            top.result = true;
+            const link = /HYPERLINK\s+(?:\\l\s+)?"([^"]+)"/i.exec(top.code);
+            if (link && link[1] !== undefined && !/\\l/.test(top.code)) {
+                top.href = link[1];
             }
             continue;
         }
@@ -417,15 +500,15 @@ function buildRuns(chars, fcs, start, end, chpx, fields) {
             fields.pop();
             continue;
         }
-        if (fields.length && !fields[fields.length - 1].result) {
-            fields[fields.length - 1].code += String.fromCharCode(c);
+        if (top && !top.result) {
+            top.code += String.fromCharCode(c);
             continue;
         }
-        const props = findRun(chpx, fcs[i]) || {};
+        const props = findRun(chpx, fcs[i] ?? 0) ?? {};
         if (props.hidden) {
             continue;
         }
-        let text;
+        let text: string;
         if (c === 0x0b) {
             runs.push({ text: '', br: true });
             current = undefined;
@@ -441,15 +524,34 @@ function buildRuns(chars, fcs, start, end, chpx, fields) {
         if (c === 0x1f || c === 0xad) {
             continue;
         }
-        let href;
+        let href: string | undefined;
         for (let f = fields.length - 1; f >= 0 && !href; f--) {
-            href = fields[f].href;
+            href = fields[f]?.href;
         }
-        const format = {};
-        for (const key of ['b', 'i', 'u', 's', 'sup', 'sub', 'size', 'color']) {
-            if (props[key]) {
-                format[key] = props[key];
-            }
+        const format: RunFormat = {};
+        if (props.b) {
+            format.b = props.b;
+        }
+        if (props.i) {
+            format.i = props.i;
+        }
+        if (props.u) {
+            format.u = props.u;
+        }
+        if (props.s) {
+            format.s = props.s;
+        }
+        if (props.sup) {
+            format.sup = props.sup;
+        }
+        if (props.sub) {
+            format.sub = props.sub;
+        }
+        if (props.size) {
+            format.size = props.size;
+        }
+        if (props.color) {
+            format.color = props.color;
         }
         if (href) {
             format.href = href;
@@ -459,7 +561,24 @@ function buildRuns(chars, fcs, start, end, chpx, fields) {
     return runs;
 }
 
-function readDoc(bytes) {
+function paragraph(runs: Run[], pap: PapProps, styles: (number | undefined)[]): ParagraphBlock {
+    const block: ParagraphBlock = { type: 'p', runs };
+    const style = styleName(styles[pap.istd]);
+    if (style) {
+        block.style = style;
+    }
+    if (pap.align && pap.align !== 'left') {
+        block.align = pap.align;
+    }
+    if (pap.ilfo) {
+        block.list = { ordered: false, level: pap.ilvl ?? 0 };
+    } else if (pap.indent !== undefined && pap.indent > 0) {
+        block.indent = Math.round(pap.indent / 15);
+    }
+    return block;
+}
+
+export function readDoc(bytes: Uint8Array): DocModel {
     if (!isCfb(bytes)) {
         throw new DocError('The file is not a Word 97-2003 document.');
     }
@@ -479,21 +598,23 @@ function readDoc(bytes) {
     const chpx = readFkps(word, table, fib.chpx, parseChpx);
     const styles = readStyles(table, fib.stshf);
 
-    const blocks = [];
-    const fields = [];
-    let row;
-    let cell;
-    let tableBlock;
+    const blocks: Block[] = [];
+    const fields: FieldState[] = [];
+    let row: TableCell[] | undefined;
+    let cell: Block[] | undefined;
+    let tableBlock: TableBlock | undefined;
     let start = 0;
 
-    const closeTable = () => {
+    const closeTable = (): void => {
         if (tableBlock && row && (row.length || (cell && cell.length))) {
             if (cell && cell.length) {
-                row.push(cell);
+                row.push({ blocks: cell });
             }
             tableBlock.rows.push(row);
         }
-        tableBlock = row = cell = undefined;
+        tableBlock = undefined;
+        row = undefined;
+        cell = undefined;
     };
 
     for (let i = 0; i < chars.length; i++) {
@@ -501,12 +622,12 @@ function readDoc(bytes) {
         if (c !== 0x0d && c !== 0x07 && c !== 0x0c) {
             continue;
         }
-        const pap = findRun(papx, fcs[i]) || { istd: 0 };
+        const pap = findRun(papx, fcs[i] ?? 0) ?? { istd: 0 };
         const runs = buildRuns(chars, fcs, start, i, chpx, fields);
         start = i + 1;
 
         if (pap.inTable) {
-            if (!tableBlock) {
+            if (!tableBlock || !row || !cell) {
                 tableBlock = { type: 'table', rows: [] };
                 blocks.push(tableBlock);
                 row = [];
@@ -521,7 +642,7 @@ function readDoc(bytes) {
             }
             cell.push(paragraph(runs, pap, styles));
             if (c === 0x07) {
-                row.push(cell);
+                row.push({ blocks: cell });
                 cell = [];
             }
             continue;
@@ -543,22 +664,3 @@ function readDoc(bytes) {
     }
     return { blocks };
 }
-
-function paragraph(runs, pap, styles) {
-    const block = { type: 'p', runs };
-    const style = styleName(styles[pap.istd]);
-    if (style) {
-        block.style = style;
-    }
-    if (pap.align && pap.align !== 'left') {
-        block.align = pap.align;
-    }
-    if (pap.ilfo) {
-        block.list = { ordered: false, level: pap.ilvl || 0 };
-    } else if (pap.indent > 0) {
-        block.indent = Math.round(pap.indent / 15);
-    }
-    return block;
-}
-
-module.exports = { readDoc, DocError };

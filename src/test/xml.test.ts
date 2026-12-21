@@ -1,8 +1,6 @@
-'use strict';
-
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { parseXml, serialize, child, find, textOf, setAttr } = require('../src/core/xml.js');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseXml, serialize, child, find, textOf, setAttr } from '../webview/core/xml.ts';
 
 const SOURCE =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
@@ -18,16 +16,19 @@ test('a parsed part serializes back to the same text', () => {
 test('text and attributes are decoded', () => {
     const doc = parseXml(SOURCE);
     const t = find(doc, 'w:t');
+    assert.ok(t);
     assert.equal(textOf(t), ' a & b <c> ');
     assert.equal(t.attrs['xml:space'], 'preserve');
     const p = find(doc, 'w:p');
+    assert.ok(p);
     assert.equal(p.attrs['w:rsidR'], '00AB');
-    assert.equal(child(child(p, 'w:r'), 'w:t').attrs['xml:space'], 'preserve');
+    assert.equal(child(child(p, 'w:r'), 'w:t')?.attrs['xml:space'], 'preserve');
 });
 
 test('an edited node is re-encoded, the rest stays verbatim', () => {
     const doc = parseXml(SOURCE);
     const t = find(doc, 'w:t');
+    assert.ok(t);
     t.children = [{ text: 'new <&> text' }];
     setAttr(t, 'xml:space', 'preserve');
     const out = serialize(doc);

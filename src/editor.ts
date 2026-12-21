@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { Utils } from 'vscode-uri';
-import { Disposable, disposeAll } from './dispose';
+import { Disposable, disposeAll } from './common/dispose';
 import DocumentView from './view';
 
 export type Kind = 'pdf' | 'docx' | 'doc';
@@ -38,7 +38,7 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
     private readonly _views = new Set<DocumentView>();
     private _lastView: DocumentView | undefined;
     private _dirty: boolean;
-    private _watchTimer: any;
+    private _watchTimer: ReturnType<typeof setTimeout> | undefined;
     private _warned = false;
 
     private readonly _onDidDispose = this._register(new vscode.EventEmitter<void>());
@@ -47,14 +47,21 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
     private readonly _onDidChange = this._register(new vscode.EventEmitter<void>());
     public readonly onDidChange = this._onDidChange.event;
 
+    public readonly uri: vscode.Uri;
+    public readonly kind: Kind;
+    public readonly restored: boolean;
+
     private constructor(
-        public readonly uri: vscode.Uri,
-        public readonly kind: Kind,
+        uri: vscode.Uri,
+        kind: Kind,
         initialContent: Promise<Uint8Array>,
         // true when the model was restored from a hot-exit backup, so the disk file is not the content to show
-        public readonly restored: boolean
+        restored: boolean
     ) {
         super();
+        this.uri = uri;
+        this.kind = kind;
+        this.restored = restored;
         this._dirty = restored;
         const ready: Promise<void> = initialContent.then(data => {
             // A revert before the first read finished has already replaced the model.
@@ -63,7 +70,7 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
             }
         });
         this._ready = ready;
-        ready.catch(() => undefined);
+        void ready.catch(() => undefined);
         this.watch();
     }
 
@@ -84,40 +91,51 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
         return this._dirty;
     }
 
-    attach(view: DocumentView) {
+    attach(view: DocumentView): void {
         this._views.add(view);
     }
 
-    detach(view: DocumentView) {
+    detach(view: DocumentView): void {
         this._views.delete(view);
         if (this._lastView === view) {
             this._lastView = undefined;
         }
     }
 
-    private watch() {
+    private watch(): void {
         if (this.uri.scheme === 'untitled') {
             return;
         }
         try {
+            const folder = vscode.Uri.from(Utils.dirname(this.uri));
             const watcher = vscode.workspace.createFileSystemWatcher(
-                new vscode.RelativePattern(Utils.dirname(this.uri) as any, Utils.basename(this.uri))
+                new vscode.RelativePattern(folder, Utils.basename(this.uri))
             );
-            const onDisk = () => {
-                clearTimeout(this._watchTimer);
-                this._watchTimer = setTimeout(() => this.diskChanged().catch(() => undefined), 300);
+            const onDisk = (): void => {
+                if (this._watchTimer !== undefined) {
+                    clearTimeout(this._watchTimer);
+                }
+                this._watchTimer = setTimeout(() => {
+                    void this.diskChanged().catch(() => undefined);
+                }, 300);
             };
             this._register(watcher);
             this._register(watcher.onDidChange(onDisk));
             this._register(watcher.onDidCreate(onDisk));
-            this._register({ dispose: () => clearTimeout(this._watchTimer) });
+            this._register({
+                dispose: () => {
+                    if (this._watchTimer !== undefined) {
+                        clearTimeout(this._watchTimer);
+                    }
+                }
+            });
         } catch {
             // No watcher support (virtual file systems).
         }
     }
 
     // Reloads a clean document when the file changes on disk; a dirty one only warns, it never loses edits.
-    private async diskChanged() {
+    private async diskChanged(): Promise<void> {
         await this._ready;
         const disk = await readFile(this.uri);
         if (sameBytes(disk, this._documentData)) {
@@ -142,13 +160,13 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
         }
     }
 
-    private refreshViews() {
+    private refreshViews(): void {
         for (const view of this._views) {
             view.refresh();
         }
     }
 
-    change(_label: string, view: DocumentView) {
+    change(_label: string, view: DocumentView): void {
         if (!this.editable) {
             return;
         }
@@ -175,7 +193,6 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
     }
 
     async saveAs(target: vscode.Uri, cancellation: vscode.CancellationToken, backup = false): Promise<void> {
-        // Rejects when the webview cannot produce the bytes, so VS Code reports the failed save and keeps the document dirty.
         const data = await this.currentData(cancellation);
         if (cancellation.isCancellationRequested) {
             return;
@@ -214,23 +231,19 @@ export class DxDocument extends Disposable implements vscode.CustomDocument {
         await this.saveAs(destination, cancellation, true);
         return {
             id: destination.toString(),
-            delete: async () => {
-                try {
-                    await vscode.workspace.fs.delete(destination);
-                } catch {
-                    // Already gone.
-                }
+            delete: () => {
+                void vscode.workspace.fs.delete(destination).then(undefined, () => undefined);
             }
         };
     }
 
-    dispose(): void {
+    override dispose(): void {
         this._onDidDispose.fire();
         super.dispose();
     }
 }
 
-const VIEW_TYPES: { [kind in Kind]: string } = {
+const VIEW_TYPES: Record<Kind, string> = {
     pdf: 'dx-pdf-editor',
     docx: 'dx-docx-editor',
     doc: 'dx-doc-editor'
@@ -252,10 +265,13 @@ export class DxEditorProvider implements vscode.CustomEditorProvider<DxDocument>
     >();
     public readonly onDidChangeCustomDocument = this._onDidChangeCustomDocument.event;
 
-    constructor(
-        private readonly context: vscode.ExtensionContext,
-        private readonly kind: Kind
-    ) {}
+    private readonly context: vscode.ExtensionContext;
+    private readonly kind: Kind;
+
+    constructor(context: vscode.ExtensionContext, kind: Kind) {
+        this.context = context;
+        this.kind = kind;
+    }
 
     openCustomDocument(
         uri: vscode.Uri,
@@ -270,12 +286,13 @@ export class DxEditorProvider implements vscode.CustomEditorProvider<DxDocument>
         return document;
     }
 
-    async resolveCustomEditor(
+    resolveCustomEditor(
         document: DxDocument,
         webviewPanel: vscode.WebviewPanel,
         _token: vscode.CancellationToken
     ): Promise<void> {
         document.attach(new DocumentView(this.context, document, webviewPanel));
+        return Promise.resolve();
     }
 
     saveCustomDocument(document: DxDocument, cancellation: vscode.CancellationToken): Thenable<void> {

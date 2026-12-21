@@ -1,7 +1,8 @@
 // The PDF viewer: pdf.js and its viewer components, framed by the dx shell.
 // The pdf.js worker is baked into this bundle as a string and started as a same-origin blob worker,
 // the file bytes arrive from the extension host, so the viewer never loads the document over the network.
-import { pdfjsLib } from './pdfjs-global';
+import { pdfjsLib } from './pdfjs-global.ts';
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
 import {
     EventBus,
     PDFLinkService,
@@ -23,25 +24,47 @@ import {
     errorText,
     toBytes,
     fetchDirect,
-    interceptLinks
-} from './shell';
+    interceptLinks,
+    isRecord
+} from './shell.ts';
+import type { FindQuery } from './shell.ts';
 
 const { AnnotationEditorType, AnnotationMode, PasswordResponses, GlobalWorkerOptions, getDocument } = pdfjsLib;
 
+interface PdfRestoreState {
+    page: number;
+    scale: string | number;
+    rotation: number;
+}
+
+function parseRestoreState(raw: Record<string, unknown> | null): PdfRestoreState | null {
+    if (!raw) {
+        return null;
+    }
+    const page = typeof raw['page'] === 'number' ? raw['page'] : 1;
+    const scale = typeof raw['scale'] === 'string' || typeof raw['scale'] === 'number' ? raw['scale'] : 'auto';
+    const rotation = typeof raw['rotation'] === 'number' ? raw['rotation'] : 0;
+    return { page, scale, rotation };
+}
+
 const t0 = performance.now();
 const options = readOptions();
-const shell = new Shell(document.getElementById('app')!);
+const appEl = document.getElementById('app');
+if (!appEl) {
+    throw new Error('Missing #app mount point.');
+}
+const shell = new Shell(appEl);
 const viewState = new ViewState(options, '1');
 
 let worker: Worker | undefined;
 let workerUrl: string | undefined;
-let pdfDocument: any;
-let loadingTask: any;
+let pdfDocument: PDFDocumentProxy | undefined;
+let loadingTask: PDFDocumentLoadingTask | undefined;
 let editable = false;
 let changeReported = false;
-let restore: { page: number; scale: string | number; rotation: number } | null = viewState.load();
+let restore: PdfRestoreState | null = parseRestoreState(viewState.load());
 
-function ensureWorker() {
+function ensureWorker(): void {
     if (!worker) {
         workerUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
         worker = new Worker(workerUrl, { type: 'module' });
@@ -87,7 +110,7 @@ const pageOf = h('span', 'dx-of', '');
 const fitWidth = button('', 'Fit width', icon(ICONS.fitWidth));
 const fitPage = button('', 'Fit page', icon(ICONS.fitPage));
 const rotate = button('', 'Rotate clockwise', icon(ICONS.rotate));
-const sep = () => h('span', 'dx-sep');
+const sep = (): HTMLSpanElement => h('span', 'dx-sep');
 const tools = h('div', 'dx-group dx-tools');
 const toolButtons = new Map<number, HTMLButtonElement>([
     [AnnotationEditorType.HIGHLIGHT, button('', 'Highlight text', icon(ICONS.highlight))],
@@ -118,8 +141,12 @@ pageIn.addEventListener('keydown', e => {
     }
 });
 pageIn.addEventListener('focus', () => pageIn.select());
-fitWidth.addEventListener('click', () => (viewer.currentScaleValue = 'page-width'));
-fitPage.addEventListener('click', () => (viewer.currentScaleValue = 'page-fit'));
+fitWidth.addEventListener('click', () => {
+    viewer.currentScaleValue = 'page-width';
+});
+fitPage.addEventListener('click', () => {
+    viewer.currentScaleValue = 'page-fit';
+});
 rotate.addEventListener('click', () => {
     viewer.pagesRotation = (viewer.pagesRotation + 90) % 360;
     saveState();
@@ -146,14 +173,14 @@ document.addEventListener('keydown', e => {
 
 // ---------- viewer events ----------
 
-function saveState() {
+function saveState(): void {
     if (!pdfDocument) {
         return;
     }
     viewState.save({ page: viewer.currentPageNumber, scale: viewer.currentScaleValue, rotation: viewer.pagesRotation });
 }
 
-function updatePage() {
+function updatePage(): void {
     const n = viewer.currentPageNumber;
     const total = pdfDocument ? pdfDocument.numPages : 0;
     if (document.activeElement !== pageIn) {
@@ -165,13 +192,19 @@ function updatePage() {
     shell.setInfo(total ? `Page ${n} of ${total}` : '');
 }
 
-// What the viewer shows, reported to the host (the integration tests wait for it).
-const reportLoaded = (text: boolean) =>
-    pdfDocument && post({ loaded: { kind: 'pdf', pages: pdfDocument.numPages, rendered: true, text } });
-eventBus.on('pagerendered', (e: any) => e.pageNumber === viewer.currentPageNumber && reportLoaded(false));
-eventBus.on('textlayerrendered', (e: any) => {
+const reportLoaded = (text: boolean): void => {
+    if (pdfDocument) {
+        post({ loaded: { kind: 'pdf', pages: pdfDocument.numPages, rendered: true, text } });
+    }
+};
+eventBus.on('pagerendered', e => {
     if (e.pageNumber === viewer.currentPageNumber) {
-        reportLoaded(!!container.querySelector('.textLayer span'));
+        reportLoaded(false);
+    }
+});
+eventBus.on('textlayerrendered', e => {
+    if (e.pageNumber === viewer.currentPageNumber) {
+        reportLoaded(Boolean(container.querySelector('.textLayer span')));
     }
 });
 eventBus.on('pagesinit', () => {
@@ -181,7 +214,7 @@ eventBus.on('pagesinit', () => {
     if (r && r.rotation) {
         viewer.pagesRotation = r.rotation;
     }
-    if (r && r.page > 1 && r.page <= pdfDocument.numPages) {
+    if (pdfDocument && r && r.page > 1 && r.page <= pdfDocument.numPages) {
         viewer.currentPageNumber = r.page;
     }
     updatePage();
@@ -191,14 +224,18 @@ eventBus.on('pagechanging', () => {
     updatePage();
     saveState();
 });
-eventBus.on('scalechanging', (e: any) => {
-    shell.showZoom(e.scale);
+eventBus.on('scalechanging', e => {
+    if (e.scale !== undefined) {
+        shell.showZoom(e.scale);
+    }
     saveState();
 });
-eventBus.on('updatefindmatchescount', (e: any) => {
-    shell.setFindCount(e.matchesCount.current, e.matchesCount.total);
+eventBus.on('updatefindmatchescount', e => {
+    if (e.matchesCount) {
+        shell.setFindCount(e.matchesCount.current, e.matchesCount.total);
+    }
 });
-eventBus.on('updatefindcontrolstate', (e: any) => {
+eventBus.on('updatefindcontrolstate', e => {
     if (e.state === FindState.PENDING) {
         return;
     }
@@ -208,14 +245,14 @@ eventBus.on('updatefindcontrolstate', (e: any) => {
         shell.setFindCount(e.matchesCount.current, e.matchesCount.total);
     }
 });
-eventBus.on('annotationeditormodechanged', (e: any) => {
+eventBus.on('annotationeditormodechanged', e => {
     for (const [mode, b] of toolButtons) {
         b.classList.toggle('on', e.mode === mode);
         b.setAttribute('aria-pressed', String(e.mode === mode));
     }
 });
 
-const find = (query: any, again: boolean, previous: boolean) =>
+const find = (query: FindQuery, again: boolean, previous: boolean): void => {
     eventBus.dispatch('find', {
         source: shell,
         type: again ? 'again' : '',
@@ -226,6 +263,7 @@ const find = (query: any, again: boolean, previous: boolean) =>
         findPrevious: previous,
         matchDiacritics: false
     });
+};
 shell.findHandler = {
     find: q => find(q, false, false),
     next: (q, previous) => find(q, true, previous),
@@ -233,8 +271,12 @@ shell.findHandler = {
 };
 shell.enableZoom({
     get: () => viewer.currentScale || 1,
-    set: zoom => (viewer.currentScale = zoom),
-    reset: () => (viewer.currentScaleValue = '1')
+    set: zoom => {
+        viewer.currentScale = zoom;
+    },
+    reset: () => {
+        viewer.currentScaleValue = '1';
+    }
 });
 
 // ---------- loading ----------
@@ -270,7 +312,7 @@ function askPassword(incorrect: boolean): Promise<string> {
     });
 }
 
-async function closeDocument() {
+async function closeDocument(): Promise<void> {
     if (loadingTask) {
         const task = loadingTask;
         loadingTask = undefined;
@@ -285,8 +327,7 @@ async function closeDocument() {
     }
 }
 
-async function load(bytes: Uint8Array) {
-    // A reload (revert, change on disk) keeps the position.
+async function load(bytes: Uint8Array): Promise<void> {
     if (pdfDocument && !restore) {
         restore = { page: viewer.currentPageNumber, scale: viewer.currentScaleValue, rotation: viewer.pagesRotation };
     }
@@ -309,8 +350,8 @@ async function load(bytes: Uint8Array) {
         });
         loadingTask = task;
         task.onPassword = (update: (password: string) => void, reason: number) => {
-            askPassword(reason === PasswordResponses.INCORRECT_PASSWORD).then(update, error => {
-                task.destroy();
+            askPassword(reason === PasswordResponses.INCORRECT_PASSWORD).then(update, (error: unknown) => {
+                void task.destroy();
                 shell.showError('The PDF was not opened.', errorText(error));
             });
         };
@@ -319,7 +360,7 @@ async function load(bytes: Uint8Array) {
             '[dx] pdf parsed ' + Math.round(performance.now() - t0) + ' ms after start, ' + bytes.length + ' bytes'
         );
         if (loadingTask !== task) {
-            doc.destroy();
+            void doc.destroy();
             return;
         }
         loadingTask = undefined;
@@ -337,11 +378,11 @@ async function load(bytes: Uint8Array) {
         shell.setMessage(editable ? 'Ready' : 'Read-only');
         updatePage();
         container.focus();
-    } catch (error) {
-        if (error && (error as any).name === 'PasswordException') {
+    } catch (error: unknown) {
+        const name = isRecord(error) && typeof error['name'] === 'string' ? error['name'] : '';
+        if (name === 'PasswordException') {
             return;
         }
-        const name = error && (error as any).name;
         const detail =
             name === 'InvalidPDFException' ? 'The file is damaged or is not a PDF document.' : errorText(error);
         shell.showError('The PDF could not be opened.', detail);
@@ -349,31 +390,30 @@ async function load(bytes: Uint8Array) {
     }
 }
 
-async function getData(requestId: number) {
+async function getData(requestId: number): Promise<void> {
     try {
         if (!pdfDocument) {
             throw new Error('No document is open.');
         }
         shell.setMessage('Saving…');
-        const data: Uint8Array = await pdfDocument.saveDocument();
+        const data = await pdfDocument.saveDocument();
         changeReported = false;
         post({ response: true, requestId, body: data });
         shell.setMessage('Ready');
-    } catch (error) {
+    } catch (error: unknown) {
         shell.setMessage('Save failed');
         post({ response: true, requestId, error: errorText(error) });
     }
 }
 
-window.addEventListener('message', (event: MessageEvent) => {
+window.addEventListener('message', (event: MessageEvent<unknown>) => {
     const message = event.data;
-    if (!message || typeof message !== 'object') {
+    if (!isRecord(message)) {
         return;
     }
-    if (message.type === 'getData') {
-        getData(message.requestId);
-    } else if (message.type === 'test' && options.test && pdfDocument) {
-        // Integration tests: a free text annotation, as if typed with the text tool.
+    if (message['type'] === 'getData' && typeof message['requestId'] === 'number') {
+        void getData(message['requestId']);
+    } else if (message['type'] === 'test' && options.test && pdfDocument) {
         pdfDocument.annotationStorage.setValue('pdfjs_internal_editor_test', {
             annotationType: AnnotationEditorType.FREETEXT,
             color: [0, 0, 0],
@@ -384,22 +424,21 @@ window.addEventListener('message', (event: MessageEvent) => {
             rotation: 0,
             id: null
         });
-    } else if (typeof message.failed === 'string') {
-        shell.showError('The PDF could not be opened.', message.failed);
-    } else if (message.refresh || message.content) {
-        const bytes = toBytes(message.content);
+    } else if (typeof message['failed'] === 'string') {
+        shell.showError('The PDF could not be opened.', message['failed']);
+    } else if (message['refresh'] || message['content']) {
+        const bytes = toBytes(message['content']);
         if (!bytes) {
             shell.showError('The document did not reach the viewer.');
             return;
         }
-        editable = !!message.editable;
-        // pdf.js transfers the buffer to its worker: keep the copy the host sent intact.
-        load(bytes.slice());
+        editable = Boolean(message['editable']);
+        void load(bytes.slice());
     }
 });
 
 window.addEventListener('unload', () => {
-    closeDocument();
+    void closeDocument();
     if (worker) {
         worker.terminate();
     }
@@ -410,13 +449,12 @@ window.addEventListener('unload', () => {
 
 // The worker boots while the file is on its way.
 ensureWorker();
-editable = !!options.editable;
+editable = Boolean(options.editable);
 if (options.directUrl) {
-    // Any failure falls back to the host round trip.
-    fetchDirect(options.directUrl).then(bytes => {
+    void fetchDirect(options.directUrl).then(bytes => {
         if (bytes) {
             console.log('[dx] file fetched in ' + Math.round(performance.now() - t0) + ' ms');
-            load(bytes);
+            void load(bytes);
         } else {
             post({ refresh: true });
         }

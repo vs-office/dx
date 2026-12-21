@@ -1,10 +1,9 @@
-// The .docx and .doc viewer. The format is decided by the bytes, not by the file name:
-// a .doc that is really a .docx (or the other way round) still opens, read-only when dx cannot write it back.
-// Editing is deliberately small: text inside a paragraph can be typed, deleted and pasted (as plain text);
-// paragraphs cannot be split, joined or reformatted, so the structure of the document always survives a save.
-import { readDocx, writeDocx } from '../core/docx';
-import { readDoc } from '../core/doc';
-import { Renderer } from './render';
+// The .docx and .doc viewer. The format is decided by the bytes, not by the file name.
+import { readDocx, writeDocx } from './core/docx.ts';
+import type { DocxDocument } from './core/docx.ts';
+import { readDoc } from './core/doc.ts';
+import type { DocModel, DocxEdit, DocxEditSegment } from './core/model.ts';
+import { Renderer } from './render.ts';
 import {
     Shell,
     ViewState,
@@ -18,15 +17,67 @@ import {
     toBytes,
     fetchDirect,
     interceptLinks,
-    FindQuery
-} from './shell';
+    isRecord
+} from './shell.ts';
+import type { FindQuery } from './shell.ts';
+
+interface CssHighlight {
+    add(...ranges: Range[]): void;
+}
+interface CssHighlightRegistry {
+    set(name: string, highlight: CssHighlight): void;
+    delete(name: string): void;
+}
+interface CssWithHighlights {
+    highlights?: CssHighlightRegistry;
+}
+type HighlightConstructor = new (...ranges: Range[]) => CssHighlight;
+
+interface WordSavedState {
+    zoom: number | 'fit';
+    scroll: number;
+}
+
+function parseSavedState(raw: Record<string, unknown> | null): WordSavedState | null {
+    if (!raw) {
+        return null;
+    }
+    const z = raw['zoom'];
+    const zoom: number | 'fit' = z === 'fit' ? 'fit' : typeof z === 'number' ? z : 'fit';
+    const scroll = typeof raw['scroll'] === 'number' ? raw['scroll'] : 0;
+    return { zoom, scroll };
+}
+
+function parseFindQuery(json: string): FindQuery | null {
+    try {
+        const parsed: unknown = JSON.parse(json);
+        if (
+            isRecord(parsed) &&
+            typeof parsed['query'] === 'string' &&
+            typeof parsed['caseSensitive'] === 'boolean' &&
+            typeof parsed['entireWord'] === 'boolean'
+        ) {
+            return {
+                query: parsed['query'],
+                caseSensitive: parsed['caseSensitive'],
+                entireWord: parsed['entireWord']
+            };
+        }
+    } catch {
+        // Invalid JSON.
+    }
+    return null;
+}
 
 const t0 = performance.now();
 const options = readOptions();
-const shell = new Shell(document.getElementById('app')!);
+const appEl = document.getElementById('app');
+if (!appEl) {
+    throw new Error('Missing #app mount point.');
+}
+const shell = new Shell(appEl);
 const viewState = new ViewState(options, '1');
 const PX_PER_PT = 4 / 3;
-// A document with more blocks than this is rendered in slices: the first pages show at once, the rest follows.
 const CHUNK_MIN_BLOCKS = 300;
 const SLICE_MS = 12;
 
@@ -36,7 +87,7 @@ const pagesEl = h('div', 'dx-pages');
 scroller.appendChild(pagesEl);
 shell.main.appendChild(scroller);
 
-let docx: any;
+let docx: DocxDocument | undefined;
 let pages: HTMLElement[] = [];
 let images: string[] = [];
 let words = 0;
@@ -47,8 +98,7 @@ let canEdit = false;
 let editing = false;
 let changeReported = false;
 const dirty = new Set<number>();
-let saved = viewState.load();
-// The document is still being rendered in slices; positions measured now would be wrong.
+let saved: WordSavedState | null = parseSavedState(viewState.load());
 let loading = false;
 let renderToken = 0;
 let renderer: Renderer | undefined;
@@ -70,7 +120,7 @@ fitBtn.addEventListener('click', () => {
     applyZoom(fitZoom());
 });
 
-function setEditing(on: boolean) {
+function setEditing(on: boolean): void {
     editing = on && canEdit;
     pagesEl.contentEditable = editing ? 'true' : 'false';
     pagesEl.spellcheck = false;
@@ -87,10 +137,10 @@ function fitZoom(): number {
     return available > 0 ? Math.min(4, Math.max(0.25, available / (pageWidthPt * PX_PER_PT))) : 1;
 }
 
-function applyZoom(z: number) {
+function applyZoom(z: number): void {
     const anchor = scroller.scrollTop / Math.max(1, scroller.scrollHeight);
     zoom = z;
-    (pagesEl.style as any).zoom = String(z);
+    pagesEl.style.setProperty('zoom', String(z));
     scroller.scrollTop = anchor * scroller.scrollHeight;
     shell.showZoom(z);
     updatePage();
@@ -115,7 +165,7 @@ new ResizeObserver(() => {
     }
 }).observe(scroller);
 
-function saveState() {
+function saveState(): void {
     if (loading) {
         return;
     }
@@ -126,11 +176,17 @@ function saveState() {
 }
 
 for (const type of ['wheel', 'keydown', 'pointerdown']) {
-    scroller.addEventListener(type, () => (interacted = true), { passive: true });
+    scroller.addEventListener(
+        type,
+        () => {
+            interacted = true;
+        },
+        { passive: true }
+    );
 }
 
 let pageFrame = 0;
-function updatePage() {
+function updatePage(): void {
     if (pageFrame) {
         return;
     }
@@ -140,7 +196,8 @@ function updatePage() {
         const middle = view.top + view.height / 3;
         let current = 1;
         for (let i = 0; i < pages.length; i++) {
-            if (pages[i].getBoundingClientRect().top <= middle) {
+            const page = pages[i];
+            if (page && page.getBoundingClientRect().top <= middle) {
                 current = i + 1;
             }
         }
@@ -160,17 +217,31 @@ scroller.addEventListener(
 
 // ---------- find ----------
 
-const highlights: any = (globalThis as any).CSS && (CSS as any).highlights;
-const HighlightCtor: any = (globalThis as any).Highlight;
+function getHighlightRegistry(): CssHighlightRegistry | undefined {
+    const cssObj: unknown = Reflect.get(globalThis, 'CSS');
+    if (isRecord(cssObj)) {
+        const registry = (cssObj as CssWithHighlights).highlights;
+        return registry;
+    }
+    return undefined;
+}
+
+function getHighlightCtor(): HighlightConstructor | undefined {
+    const ctor: unknown = Reflect.get(globalThis, 'Highlight');
+    return typeof ctor === 'function' ? (ctor as HighlightConstructor) : undefined;
+}
+
+const highlights = getHighlightRegistry();
+const HighlightCtor = getHighlightCtor();
 let matches: Range[] = [];
 let matchIndex = -1;
 let matchKey = '';
 
-function escapeRegExp(s: string) {
+function escapeRegExp(s: string): string {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function search(q: FindQuery) {
+function search(q: FindQuery): void {
     matches = [];
     const flags = 'gu' + (q.caseSensitive ? '' : 'i');
     const body = escapeRegExp(q.query);
@@ -181,28 +252,32 @@ function search(q: FindQuery) {
         let text = '';
         const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT, {
             acceptNode: n =>
-                n.parentElement && n.parentElement.closest('.dx-marker')
-                    ? NodeFilter.FILTER_REJECT
-                    : NodeFilter.FILTER_ACCEPT
+                n.parentElement?.closest('.dx-marker') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
         });
         for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-            // Nested paragraphs (text boxes) are searched on their own.
-            if (n.parentElement!.closest('.dx-p') !== p) {
+            if (!(n instanceof Text)) {
                 continue;
             }
-            nodes.push(n as Text);
+            if (n.parentElement?.closest('.dx-p') !== p) {
+                continue;
+            }
+            nodes.push(n);
             starts.push(text.length);
-            text += (n as Text).data;
+            text += n.data;
         }
         if (!text) {
             continue;
         }
-        const locate = (offset: number, end: boolean): [Text, number] => {
+        const locate = (offset: number, end: boolean): [Text, number] | undefined => {
             let i = nodes.length - 1;
-            while (i > 0 && (starts[i] > offset || (end && starts[i] === offset))) {
+            while (i > 0 && ((starts[i] ?? 0) > offset || (end && (starts[i] ?? 0) === offset))) {
                 i--;
             }
-            return [nodes[i], offset - starts[i]];
+            const node = nodes[i];
+            if (!node) {
+                return undefined;
+            }
+            return [node, offset - (starts[i] ?? 0)];
         };
         re.lastIndex = 0;
         let m: RegExpExecArray | null;
@@ -211,11 +286,14 @@ function search(q: FindQuery) {
                 re.lastIndex++;
                 continue;
             }
+            const startLoc = locate(m.index, false);
+            const endLoc = locate(m.index + m[0].length, true);
+            if (!startLoc || !endLoc) {
+                continue;
+            }
             const range = document.createRange();
-            const [sn, so] = locate(m.index, false);
-            const [en, eo] = locate(m.index + m[0].length, true);
-            range.setStart(sn, so);
-            range.setEnd(en, eo);
+            range.setStart(startLoc[0], startLoc[1]);
+            range.setEnd(endLoc[0], endLoc[1]);
             matches.push(range);
         }
     }
@@ -224,7 +302,7 @@ function search(q: FindQuery) {
     }
 }
 
-function showMatch(index: number) {
+function showMatch(index: number): void {
     matchIndex = index;
     const range = matches[index];
     if (highlights && HighlightCtor) {
@@ -247,18 +325,17 @@ function showMatch(index: number) {
     }
 }
 
-function runFind(q: FindQuery) {
+function runFind(q: FindQuery): void {
     search(q);
     matchKey = JSON.stringify(q);
-    // Start from the first match below the top of the view.
     const top = scroller.getBoundingClientRect().top;
-    let first = matches.findIndex(r => r.getBoundingClientRect().bottom >= top);
+    const first = matches.findIndex(r => r.getBoundingClientRect().bottom >= top);
     showMatch(matches.length ? Math.max(0, first) : -1);
 }
 
-shell.findHandler = {
+const findHandler = {
     find: runFind,
-    next: (q, previous) => {
+    next: (q: FindQuery, previous: boolean): void => {
         if (JSON.stringify(q) !== matchKey) {
             runFind(q);
             return;
@@ -269,7 +346,7 @@ shell.findHandler = {
         }
         showMatch((matchIndex + (previous ? matches.length - 1 : 1)) % matches.length);
     },
-    clear: () => {
+    clear: (): void => {
         matches = [];
         matchIndex = -1;
         matchKey = '';
@@ -279,12 +356,13 @@ shell.findHandler = {
         }
     }
 };
+shell.findHandler = findHandler;
 
 // ---------- editing ----------
 
 const paragraphOf = (node: Node | null): HTMLElement | null => {
-    const el = node && (node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement);
-    return el ? (el.closest('.dx-p[data-p]') as HTMLElement | null) : null;
+    const el = node instanceof Element ? node : node?.parentElement;
+    return el ? el.closest<HTMLElement>('.dx-p[data-p]') : null;
 };
 
 let inputParagraph: HTMLElement | null = null;
@@ -313,11 +391,10 @@ pagesEl.addEventListener('beforeinput', (e: InputEvent) => {
         e.preventDefault();
         return;
     }
-    // Every change must stay inside one paragraph: no joins across paragraph ends, no multi-paragraph deletes.
     const ranges: StaticRange[] = e.getTargetRanges();
     const selection = window.getSelection();
     const pairs: [Node, Node][] = ranges.length
-        ? ranges.map(r => [r.startContainer, r.endContainer] as [Node, Node])
+        ? ranges.map(r => [r.startContainer, r.endContainer])
         : selection && selection.rangeCount
           ? [[selection.getRangeAt(0).startContainer, selection.getRangeAt(0).endContainer]]
           : [];
@@ -337,8 +414,9 @@ pagesEl.addEventListener('beforeinput', (e: InputEvent) => {
 pagesEl.addEventListener('input', () => {
     const selection = window.getSelection();
     for (const p of [inputParagraph, selection ? paragraphOf(selection.anchorNode) : null]) {
-        if (p && p.dataset.p !== undefined) {
-            dirty.add(+p.dataset.p);
+        const pId = p?.dataset['p'];
+        if (pId !== undefined) {
+            dirty.add(+pId);
         }
     }
     inputParagraph = null;
@@ -347,10 +425,11 @@ pagesEl.addEventListener('input', () => {
         post({ changed: true, reason: 'Edit text' });
     }
     if (matchKey) {
-        // The text moved under the find results.
-        const q = JSON.parse(matchKey);
-        search(q);
-        showMatch(Math.min(matchIndex, matches.length - 1));
+        const q = parseFindQuery(matchKey);
+        if (q) {
+            search(q);
+            showMatch(Math.min(matchIndex, matches.length - 1));
+        }
     }
 });
 
@@ -372,29 +451,26 @@ document.addEventListener('keydown', e => {
     }
 });
 
-// The pieces of an edited paragraph in document order: rendered pieces by slot, everything else as loose text.
-function segments(p: HTMLElement) {
-    const out: { slot?: number; text: string }[] = [];
+function segments(p: HTMLElement): DocxEditSegment[] {
+    const out: DocxEditSegment[] = [];
     const seen = new Set<number>();
-    const walk = (node: Node) => {
+    const walk = (node: Node): void => {
         for (const c of Array.from(node.childNodes)) {
-            if (c.nodeType === Node.TEXT_NODE) {
-                out.push({ text: (c as Text).data });
-            } else if (c.nodeType === Node.ELEMENT_NODE) {
-                const el = c as HTMLElement;
-                if (el.classList.contains('dx-marker')) {
+            if (c instanceof Text) {
+                out.push({ text: c.data });
+            } else if (c instanceof HTMLElement) {
+                if (c.classList.contains('dx-marker')) {
                     continue;
                 }
-                const slot = el.dataset.s;
+                const slot = c.dataset['s'];
                 const last = out[out.length - 1];
                 if (slot !== undefined && last && last.slot === +slot) {
-                    // A piece that a line or a page break cut in two.
-                    last.text += el.textContent || '';
+                    last.text += c.textContent ?? '';
                 } else if (slot !== undefined && !seen.has(+slot)) {
                     seen.add(+slot);
-                    out.push({ slot: +slot, text: el.textContent || '' });
-                } else if (el.tagName !== 'BR') {
-                    walk(el);
+                    out.push({ slot: +slot, text: c.textContent ?? '' });
+                } else if (c.tagName !== 'BR') {
+                    walk(c);
                 }
             }
         }
@@ -403,9 +479,8 @@ function segments(p: HTMLElement) {
     return out;
 }
 
-// A piece of text that a page break went through is in two parts; it is one piece of the document.
-function joinSlots(list: { slot?: number; text: string }[]) {
-    const out: { slot?: number; text: string }[] = [];
+function joinSlots(list: DocxEditSegment[]): DocxEditSegment[] {
+    const out: DocxEditSegment[] = [];
     for (const segment of list) {
         const prev = out[out.length - 1];
         if (prev && segment.slot !== undefined && prev.slot === segment.slot) {
@@ -417,14 +492,13 @@ function joinSlots(list: { slot?: number; text: string }[]) {
     return out;
 }
 
-function getData(requestId: number) {
+function getData(requestId: number): void {
     try {
         if (!docx) {
             throw new Error('This document cannot be saved by dx.');
         }
-        const edits = [];
+        const edits: DocxEdit[] = [];
         for (const id of dirty) {
-            // A paragraph that a page break goes through is shown as one part per sheet.
             const parts = Array.from(pagesEl.querySelectorAll<HTMLElement>(`.dx-p[data-p="${id}"]`));
             if (parts.length) {
                 edits.push({ p: id, segments: joinSlots(parts.flatMap(segments)) });
@@ -433,7 +507,7 @@ function getData(requestId: number) {
         const body = writeDocx(docx, edits);
         changeReported = false;
         post({ response: true, requestId, body });
-    } catch (error) {
+    } catch (error: unknown) {
         post({ response: true, requestId, error: errorText(error) });
     }
 }
@@ -455,32 +529,32 @@ function detect(bytes: Uint8Array): 'docx' | 'doc' | 'rtf' | 'unknown' {
     return 'unknown';
 }
 
-function load(bytes: Uint8Array, editable: boolean) {
-    // Stops the slices of a previous, still unfinished render.
+function load(bytes: Uint8Array, editable: boolean): void {
     const token = ++renderToken;
     loading = false;
     if (renderer) {
         renderer.dispose();
     }
-    const keep = pagesEl.childNodes.length
+    const keep: WordSavedState | null = pagesEl.childNodes.length
         ? { zoom: fitWidth ? 'fit' : zoom, scroll: scroller.scrollTop / Math.max(1, scroller.scrollHeight) }
         : null;
     for (const url of images) {
         URL.revokeObjectURL(url);
     }
-    shell.findHandler!.clear();
+    findHandler.clear();
     pagesEl.textContent = '';
     dirty.clear();
     changeReported = false;
     docx = undefined;
-    let model;
-    let files;
+    let model: DocModel;
+    let files: Record<string, Uint8Array> | undefined;
     const format = detect(bytes);
     try {
         if (format === 'docx') {
-            docx = readDocx(bytes);
-            model = docx.model;
-            files = docx.files;
+            const parsed = readDocx(bytes);
+            docx = parsed;
+            model = parsed.model;
+            files = parsed.files;
         } else if (format === 'doc') {
             model = readDoc(bytes);
         } else if (format === 'rtf') {
@@ -490,12 +564,11 @@ function load(bytes: Uint8Array, editable: boolean) {
         } else {
             throw new Error('The file is neither a Word 97-2003 (.doc) nor a Word 2007+ (.docx) document.');
         }
-    } catch (error) {
+    } catch (error: unknown) {
         shell.showError('The document could not be opened.', errorText(error));
         post({ error: `Could not open '${options.name}': ${errorText(error)}` });
         return;
     }
-    // Only the OOXML format can be written back, and only to a .docx file.
     canEdit = editable && format === 'docx' && options.kind === 'docx';
     if (!canEdit) {
         docx = undefined;
@@ -505,18 +578,17 @@ function load(bytes: Uint8Array, editable: boolean) {
         shell.main.appendChild(scroller);
     }
     pagesEl.classList.toggle('dx-plain', format === 'doc');
-    pageWidthPt = (model.page && model.page.width) || 595.3;
+    pageWidthPt = model.page?.width ?? 595.3;
 
     const current = new Renderer(pagesEl, files, canEdit, scroller);
     renderer = current;
     const steps = current.steps(model);
-    const state = keep || saved;
+    const state = keep ?? saved;
     saved = null;
     interacted = false;
     loading = true;
 
-    // Runs render steps until `stop` says so; true when the whole document is rendered.
-    const pump = (stop: () => boolean) => {
+    const pump = (stop: () => boolean): boolean => {
         while (!stop()) {
             if (steps.next().done) {
                 return true;
@@ -524,14 +596,14 @@ function load(bytes: Uint8Array, editable: boolean) {
         }
         return false;
     };
-    const sync = () => {
+    const sync = (): void => {
         const rendered = current.result();
         pages = rendered.pages;
         images = rendered.images;
         words = rendered.words;
         current.numberPages();
     };
-    const finish = () => {
+    const finish = (): void => {
         sync();
         loading = false;
         editBtn.style.display = canEdit ? '' : 'none';
@@ -545,9 +617,11 @@ function load(bytes: Uint8Array, editable: boolean) {
         saveState();
         updatePage();
         if (matchKey) {
-            // The user searched while the rest of the document was still being added.
-            search(JSON.parse(matchKey));
-            showMatch(Math.min(matchIndex, matches.length - 1));
+            const q = parseFindQuery(matchKey);
+            if (q) {
+                search(q);
+                showMatch(Math.min(matchIndex, matches.length - 1));
+            }
         }
         console.log('[dx] document rendered ' + Math.round(performance.now() - t0) + ' ms after start');
         post({ loaded: { kind: format, pages: pages.length, words, editable: canEdit } });
@@ -559,9 +633,8 @@ function load(bytes: Uint8Array, editable: boolean) {
     editBtn.style.display = 'none';
     pagesEl.contentEditable = 'false';
     fitWidth = !state || state.zoom === 'fit';
-    applyZoom(fitWidth ? Math.min(1, fitZoom()) : +state.zoom || 1);
+    applyZoom(fitWidth ? Math.min(1, fitZoom()) : state && typeof state.zoom === 'number' ? state.zoom : 1);
     if (fitWidth && fitZoom() >= 1) {
-        // A wide panel shows the page at its real size; narrow ones follow the width.
         fitWidth = false;
     }
     scroller.focus();
@@ -571,7 +644,7 @@ function load(bytes: Uint8Array, editable: boolean) {
     }
     shell.setMessage('Rendering…');
     updatePage();
-    const slice = () => {
+    const slice = (): void => {
         if (token !== renderToken) {
             return;
         }
@@ -588,11 +661,10 @@ function load(bytes: Uint8Array, editable: boolean) {
     setTimeout(slice, 0);
 }
 
-// Integration tests: type into the first editable paragraph the way the browser would.
-function testEdit() {
+function testEdit(): void {
     setEditing(true);
-    const p = pagesEl.querySelector('.dx-p[data-p]') as HTMLElement | null;
-    const piece = p && (p.querySelector('[data-s]') as HTMLElement | null);
+    const p = pagesEl.querySelector<HTMLElement>('.dx-p[data-p]');
+    const piece = p?.querySelector<HTMLElement>('[data-s]');
     if (!p || !piece) {
         return;
     }
@@ -601,35 +673,34 @@ function testEdit() {
     pagesEl.dispatchEvent(new Event('input'));
 }
 
-window.addEventListener('message', (event: MessageEvent) => {
+window.addEventListener('message', (event: MessageEvent<unknown>) => {
     const message = event.data;
-    if (!message || typeof message !== 'object') {
+    if (!isRecord(message)) {
         return;
     }
-    if (message.type === 'getData') {
-        getData(message.requestId);
-    } else if (message.type === 'test' && options.test) {
+    if (message['type'] === 'getData' && typeof message['requestId'] === 'number') {
+        getData(message['requestId']);
+    } else if (message['type'] === 'test' && options.test) {
         testEdit();
-    } else if (typeof message.failed === 'string') {
-        shell.showError('The document could not be opened.', message.failed);
-    } else if (message.refresh || message.content) {
-        const bytes = toBytes(message.content);
+    } else if (typeof message['failed'] === 'string') {
+        shell.showError('The document could not be opened.', message['failed']);
+    } else if (message['refresh'] || message['content']) {
+        const bytes = toBytes(message['content']);
         if (!bytes) {
             shell.showError('The document did not reach the viewer.');
             return;
         }
-        load(bytes, !!message.editable);
+        load(bytes, Boolean(message['editable']));
     }
 });
 
 if (options.directUrl) {
-    // Any failure falls back to the host round trip.
-    fetchDirect(options.directUrl).then(bytes => {
+    void fetchDirect(options.directUrl).then(bytes => {
         if (bytes) {
             console.log(
                 '[dx] file fetched in ' + Math.round(performance.now() - t0) + ' ms, ' + bytes.length + ' bytes'
             );
-            load(bytes, !!options.editable);
+            load(bytes, Boolean(options.editable));
         } else {
             post({ refresh: true });
         }

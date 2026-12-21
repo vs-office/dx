@@ -2,7 +2,7 @@
   "name": "dxv",
   "displayName": "dxv",
   "description": "View PDF, DOCX and DOC files in VS Code; annotate PDFs and edit the text of DOCX documents.",
-  "version": "2026.0.1",
+  "version": "2026.1.0",
   "publisher": "vs-office",
   "icon": "img/icon.png",
   "license": "SEE LICENSE IN LICENSE",
@@ -15,7 +15,8 @@
   },
   "homepage": "https://github.com/vs-office/dx#readme",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.90.0",
+    "node": ">=22.18"
   },
   "categories": [
     "Other"
@@ -168,18 +169,18 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run vendor && webpack --mode production",
-    "compile": "npm run vendor && webpack --mode none",
-    "watch": "npm run vendor && webpack --mode none --watch",
+    "check": "npm run fmt-check && npm run lint && npm run tsc && npm run test && npm run compile",
+    "fmt": "prettier --write .",
+    "fmt-check": "prettier --check .",
+    "lint": "eslint . --max-warnings=0",
+    "tsc": "tsc --noEmit",
+    "test": "node --test src/test/*.test.ts",
     "vendor": "node scripts/vendor.js",
-    "package": "vsce package --no-dependencies -o dxv.vsix",
-    "vsce-package": "npm run package",
-    "test": "node --test test/*.test.js",
-    "lint": "eslint .",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
-    "typecheck": "tsc --noEmit",
-    "check": "npm run format:check && npm run lint && npm run typecheck && npm test",
+    "compile": "npm run vendor && webpack --mode none && node scripts/build-styles.js",
+    "watch": "npm run vendor && node scripts/build-styles.js && webpack --mode none --watch",
+    "package": "npm run vendor && webpack --mode production && node scripts/build-styles.js",
+    "vsce-package": "vsce package --no-dependencies -o dxv.vsix",
+    "vscode:prepublish": "npm run package",
     "test:e2e": "npm run compile && node test/e2e/run.js",
     "parity": "node scripts/parity.js"
   },
@@ -191,17 +192,21 @@
     "@vscode/vsce": "^3.0.0",
     "assert": "^2.1.0",
     "eslint": "^9.39.5",
+    "eslint-import-resolver-typescript": "^4.0.0",
+    "eslint-plugin-import-x": "^4.0.0",
     "globals": "^17.13.0",
     "prettier": "^3.9.10",
     "process": "^0.11.10",
     "ts-loader": "^9.5.4",
     "typescript": "^5.9.3",
+    "typescript-eslint": "^8.0.0",
     "webpack": "^5.52.1",
     "webpack-cli": "^4.8.0"
   },
   "dependencies": {
-    "pdfjs-dist": "^4.10.38",
+    "fflate": "^0.8.2",
     "path-browserify": "^1.0.1",
+    "pdfjs-dist": "^4.10.38",
     "vscode-uri": "^3.0.2"
   }
 }
